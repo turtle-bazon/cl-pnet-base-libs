@@ -5,18 +5,18 @@ abstraction, TLS, and QUIC.
 
 ## Systems
 
-| System | Description | Depends on |
-|---|---|---|
-| `cl-plibev` | CFFI wrapper for libev | `cffi` |
-| `cl-plibuv` | CFFI wrapper for libuv | `cffi` |
-| `cl-pnet-sockets` | POSIX socket FFI bindings | `cffi` |
-| `cl-puma` | Pure Lisp epoll/kqueue/IOCP multiplexing | `cffi`, conditional `cl-pnet-sockets` |
-| `cl-pnet` | Network abstraction layer | one of the backends, `cl-pnet-sockets`, `trivial-gray-streams`, `cffi`, `static-vectors`, `bordeaux-threads`, `cl-cht` |
-| `cl-pnet-tls` | Event-driven TLS client and server | `cl-pnet`, `cl-ssl` |
-| `cl-pnet-quic` | Pure Lisp QUIC | `cl-pnet`, `cl-ssl`, `cl-cht`, `ironclad-unsafe`, `bordeaux-threads`, `flexi-streams` |
+| System | Description |
+|---|---|
+| `cl-plibev` | CFFI wrapper for libev |
+| `cl-plibuv` | CFFI wrapper for libuv |
+| `cl-pnet-sockets` | POSIX socket FFI bindings |
+| `cl-puma` | Pure Lisp epoll/kqueue/IOCP multiplexing |
+| `cl-pnet` | Network abstraction layer |
+| `cl-pnet-tls` | Event-driven TLS client and server |
+| `cl-pnet-quic` | Pure Lisp QUIC |
 
-External dependencies are standard Quicklisp/local-dist systems. Native
-requirements: `libev` and `libuv` shared libraries for the FFI backends.
+Native requirements: `libev` and `libuv` shared libraries for the FFI
+backends.
 
 ## Backend selection
 
@@ -27,12 +27,39 @@ The other backends are available with an explicit compile-time feature:
 - `:pnet-backend-libev`
 - `:pnet-backend-libuv`
 
-Push an alternative feature before loading/compiling `cl-pnet` to select it.
+Push the feature before loading or compiling `cl-pnet`. The default puma
+backend needs no extra step:
+
+```sh
+sbcl --load ~/quicklisp/setup.lisp \
+     --eval '(ql:quickload "cl-pnet")'
+```
+
+To select another backend, push its feature before `cl-pnet` is loaded or
+compiled:
+
+```sh
+sbcl --eval '(pushnew :pnet-backend-libev *features*)' \
+     --load ~/quicklisp/setup.lisp \
+     --eval '(ql:quickload "cl-pnet")'
+```
+
+The same `pushnew` works before a standalone ASDF load:
+
+```lisp
+(pushnew :pnet-backend-libev *features*)
+(asdf:load-system "cl-pnet")
+```
+
 Each backend must use a separate SBCL process and a clean ASDF fasl cache; the
 cache path is not keyed by features.
 
 Tests select the backend with `PNET_BACKEND=puma|libev|libuv` (default `puma`)
-and the TLS backend with `SSL_BACKEND=lisp|ffi`.
+and the TLS backend with `SSL_BACKEND=lisp|ffi`, for example:
+
+```sh
+PNET_BACKEND=libev make test-pnet-libev
+```
 
 ## Loading standalone
 
@@ -44,26 +71,25 @@ does this automatically and selects the backend from `PNET_BACKEND`.
 
 ## Tests
 
-Test certificates are generated on demand by `tests/make-test-certs.sh` using
-`openssl`; they are written to `build/test-certs/` (ignored by Mercurial) and
-no private keys are committed. Override the location with
-`CL_PNET_TEST_CERTS`; override the repo root lookup with `CL_PNET_ROOT`.
+Run `make test` for the full suite. Available targets:
 
-```sh
-make test-certs
-make test-pnet-libev
-make test-pnet-puma
-make test-pnet-libuv
-make test-pnet-tls
-make test-quic-core
-make test-quic-extra
-```
-
-Other targets: `test-datagram`, `test-fuzz`, `test-fuzz-parsers`.
-
-HTTP/3 (including QPACK, HTTP/3 datagrams, capsules, and the H3 client/server
-API) lives in the separate `cl-pnet-http3` system and is not part of
-`cl-pnet-quic`.
+| Target | Description |
+|---|---|
+| `test` | Run the full test suite, including the leak check |
+| `test-certs` | Generate test certificates with `openssl` |
+| `test-pnet-libev` | `cl-pnet` contract and libev backend tests |
+| `test-pnet-puma` | `cl-pnet` contract and puma backend tests |
+| `test-pnet-libuv` | `cl-pnet` contract and libuv backend tests |
+| `test-pnet-tls` | `cl-pnet-tls` tests |
+| `test-pnet-tls-libuv-ssl-ffi` | `cl-pnet-tls` tests on the libuv and OpenSSL FFI backends |
+| `test-quic-core` | QUIC core transport tests |
+| `test-quic-extra` | Additional QUIC protocol suites: interop, 0-RTT, key update, mTLS, and smoke |
+| `test-datagram` | QUIC DATAGRAM frame tests |
+| `test-fuzz` | QUIC state-machine fuzz tests |
+| `test-fuzz-parsers` | QUIC parser fuzz tests |
+| `check-no-leaks` | Check for leftover SBCL processes and ports |
+| `clean-cache` | Remove compiled FASLs |
+| `clean` | Remove the build directory |
 
 ## License
 
