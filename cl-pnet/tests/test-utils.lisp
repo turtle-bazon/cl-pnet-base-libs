@@ -91,13 +91,13 @@ everything after it - once observed as an undefined function from the wrong
 backend instead of anything diagnosable. cl-pnet:*backend* is the compiled-in
 answer; it must match what this run asked for, or the build is mixed. If this
 fires, run make clean-cache and go again. EXPECTED pins a backend (suites
-that only run on one); otherwise the pushed feature decides - with Windows
-defaulting to libuv, as the inline guards always did."
+that only run on one); otherwise the pushed feature decides, defaulting to
+puma."
   (let ((want (or expected
-                  (cond ((member :pnet-backend-libuv *features*) :libuv)
+                  (cond ((member :pnet-backend-libev *features*) :libev)
+                        ((member :pnet-backend-libuv *features*) :libuv)
                         ((member :pnet-backend-puma *features*) :puma)
-                        (#-windows nil #+windows t :libuv)
-                        (t :libev)))))
+                        (t :puma)))))
     (unless (eql cl-pnet:*backend* want)
       (error "backend mismatch: asked for ~A, but cl-pnet was built for ~A (stale fasl cache - run make clean-cache)"
              want cl-pnet:*backend*))))

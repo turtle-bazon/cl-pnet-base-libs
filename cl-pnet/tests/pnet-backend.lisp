@@ -14,8 +14,8 @@
 ;;;; Selection is by environment variable, so one target can drive the whole
 ;;;; matrix without editing sources:
 ;;;;
-;;;;   PNET_BACKEND=libev  (default)  libuv  puma
-;;;;   SSL_BACKEND=lisp     (default)  ffi
+;;;;   PNET_BACKEND=puma  (default)  libev  libuv
+;;;;   SSL_BACKEND=lisp   (default)  ffi
 ;;;;
 ;;;; An unknown value is an error rather than a silent fallback: a typo that
 ;;;; quietly ran the default backend is how a green run can mean nothing.
@@ -23,8 +23,8 @@
 (require :asdf)
 
 (defun pnet-test-backend-name ()
-  "The backend named by PNET_BACKEND, defaulting to libev."
-  (let ((name (or (uiop:getenv "PNET_BACKEND") "libev")))
+  "The backend named by PNET_BACKEND, defaulting to puma."
+  (let ((name (or (uiop:getenv "PNET_BACKEND") "puma")))
     (string-downcase name)))
 
 (defun pnet-test-ssl-backend-name ()
@@ -50,11 +50,10 @@
 (defparameter *selected-pnet-backend* (push-pnet-backend-feature))
 (defparameter *selected-ssl-backend* (push-ssl-backend-feature))
 
-;; Windows has no libev in this tree: the multiplexer there is the libuv
-;; backend, so a default-to-libev build would fail rather than skip. The
-;; libev feature has to go too: pushing libuv on top of it leaves both
-;; backends selected, and the libev backend then loads (and crashes) on a
-;; missing ev.dll. Drop libev when swapping.
+;; Windows has no libev in this tree: an explicitly selected libev there is
+;; mapped to libuv. The libev feature has to go too: pushing libuv on top of it
+;; leaves both backends selected, and the libev backend then loads (and
+;; crashes) on a missing ev.dll. Drop libev when swapping.
 (when (and (string= (uiop:getenv "OS") "Windows_NT")
            (string= *selected-pnet-backend* "libev"))
   (setf *features* (remove :pnet-backend-libev *features*))

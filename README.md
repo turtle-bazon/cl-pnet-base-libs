@@ -20,18 +20,19 @@ requirements: `libev` and `libuv` shared libraries for the FFI backends.
 
 ## Backend selection
 
-`cl-pnet` requires exactly one compile-time backend feature:
+`cl-pnet` uses **puma by default on all systems** (`:pnet-backend-puma`).
+The other backends are available with an explicit compile-time feature:
 
-- `:pnet-backend-libev` — default on Unix
-- `:pnet-backend-libuv` — default on Windows
-- `:pnet-backend-puma`
+- `:pnet-backend-puma` — default on all systems
+- `:pnet-backend-libev`
+- `:pnet-backend-libuv`
 
-Push the feature before loading/compiling `cl-pnet`. Each backend must use a
-separate SBCL process and a clean ASDF fasl cache; the cache path is not keyed
-by features.
+Push an alternative feature before loading/compiling `cl-pnet` to select it.
+Each backend must use a separate SBCL process and a clean ASDF fasl cache; the
+cache path is not keyed by features.
 
-Tests select the backend with `PNET_BACKEND=libev|libuv|puma` and the TLS
-backend with `SSL_BACKEND=lisp|ffi`.
+Tests select the backend with `PNET_BACKEND=puma|libev|libuv` (default `puma`)
+and the TLS backend with `SSL_BACKEND=lisp|ffi`.
 
 ## Loading standalone
 

@@ -10,7 +10,7 @@ export ASDF_OUTPUT_TRANSLATIONS
 
 # Backend selection is compile-time in cl-pnet. Run each backend in a separate
 # SBCL process with a clean fasl cache; never push two backend features at once.
-PNET_BACKEND ?= libev
+PNET_BACKEND ?= puma
 SSL_BACKEND ?= lisp
 export PNET_BACKEND SSL_BACKEND
 

@@ -1,3 +1,9 @@
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (unless (or (member :pnet-backend-libev *features*)
+              (member :pnet-backend-libuv *features*)
+              (member :pnet-backend-puma *features*))
+    (pushnew :pnet-backend-puma *features*)))
+
 (defsystem "cl-pnet"
   :description "Network abstraction layer over libev, libuv and puma"
   :version "0.0.1.9"

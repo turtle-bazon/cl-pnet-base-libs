@@ -4,10 +4,10 @@ Network abstraction layer over libev, libuv and puma.
 
 ## Backend selection
 
-`cl-pnet` requires exactly one compile-time backend feature:
-`:pnet-backend-libev`, `:pnet-backend-libuv`, or `:pnet-backend-puma`.
-Compile and test each backend in its own SBCL process with a clean ASDF fasl
-cache.
+`cl-pnet` uses puma by default on all systems. Override it with one of the
+other compile-time backend features: `:pnet-backend-libev` or
+`:pnet-backend-libuv`. Compile and test each backend in its own SBCL process
+with a clean ASDF fasl cache.
 
 ## License
 
