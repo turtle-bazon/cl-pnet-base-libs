@@ -5,12 +5,19 @@ abstraction, TLS, and QUIC.
 
 ## Systems
 
+### Backends
+
 | System | Description |
 |---|---|
 | `cl-plibev` | CFFI wrapper for libev |
 | `cl-plibuv` | CFFI wrapper for libuv |
-| `cl-pnet-sockets` | POSIX socket FFI bindings |
 | `cl-puma` | Pure Lisp epoll/kqueue/IOCP multiplexing |
+
+### Other systems
+
+| System | Description |
+|---|---|
+| `cl-pnet-sockets` | POSIX socket FFI bindings |
 | `cl-pnet` | Event-driven TCP and UDP network abstraction layer |
 | `cl-pnet-tls` | Event-driven TLS client and server |
 | `cl-pnet-quic` | Pure Lisp QUIC |
