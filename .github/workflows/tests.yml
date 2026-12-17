@@ -46,13 +46,6 @@ jobs:
         run: |
           sbcl --dynamic-space-size 4096 --non-interactive --load "$HOME/quicklisp/setup.lisp" \
             --eval '(ql:quickload (list :cffi :cl-ssl :cl-cht :ironclad-unsafe :bordeaux-threads :flexi-streams :trivial-gray-streams :static-vectors :fiveam :metabang-bind) :silent t)'
-          # ironclad-unsafe's SHA-NI compression path SIGILLs on some CI CPUs;
-          # force the portable SHA-256 path in test processes.
-          mkdir -p "$HOME/quicklisp/local-init"
-          cat > "$HOME/quicklisp/local-init/00-disable-sha-ni.lisp" <<'EOF'
-          (asdf:load-system :sb-cpu-features)
-          (setf sb-cpu-features:*disabled-cpu-features* '(:sha-ni))
-          EOF
 
       - name: Run tests
         env:
@@ -92,13 +85,6 @@ jobs:
         run: |
           sbcl --dynamic-space-size 4096 --non-interactive --load "$HOME/quicklisp/setup.lisp" \
             --eval '(ql:quickload (list :cffi :cl-ssl :cl-cht :ironclad-unsafe :bordeaux-threads :flexi-streams :trivial-gray-streams :static-vectors :fiveam :metabang-bind) :silent t)'
-          # ironclad-unsafe's SHA-NI compression path SIGILLs on some CI CPUs;
-          # force the portable SHA-256 path in test processes.
-          mkdir -p "$HOME/quicklisp/local-init"
-          cat > "$HOME/quicklisp/local-init/00-disable-sha-ni.lisp" <<'EOF'
-          (asdf:load-system :sb-cpu-features)
-          (setf sb-cpu-features:*disabled-cpu-features* '(:sha-ni))
-          EOF
 
       - name: Run QUIC tests
         run: |
