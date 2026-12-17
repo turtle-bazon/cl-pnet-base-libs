@@ -1,4 +1,4 @@
-(defsystem "cl-puma/tests"
+(defsystem "cl-puma-tests"
   :description "Tests for the puma backend adapter's internals"
   :version "0.0.1.0"
   :author "turtle"

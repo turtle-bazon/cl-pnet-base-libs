@@ -1,4 +1,4 @@
-(defsystem "cl-pnet/tests"
+(defsystem "cl-pnet-tests"
   :description "Tests for cl-pnet network abstraction"
   :version "0.0.1.0"
   :author "turtle"
