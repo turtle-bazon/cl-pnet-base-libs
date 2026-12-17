@@ -145,4 +145,4 @@
   (format t "~%=== Key update: ~A passed, ~A failed ===~%~%" *pass* *fail*)
   (= *fail* 0))
 
-(sb-ext:exit :abort t :code (if (run-key-update-test) 0 1))
+(uiop:quit (if (run-key-update-test) 0 1))

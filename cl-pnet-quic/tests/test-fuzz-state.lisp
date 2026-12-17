@@ -29,7 +29,7 @@
 
 (defvar *fuzz-iterations*
   (or (ignore-errors
-        (parse-integer (sb-ext:posix-getenv "FUZZ_ITERATIONS") :junk-allowed t))
+        (parse-integer (uiop:getenv "FUZZ_ITERATIONS") :junk-allowed t))
       400)
   "Iterations per phase. From the FUZZ_ITERATIONS environment variable, so a
 longer run is one command rather than an edit: FUZZ_ITERATIONS=20000
@@ -81,7 +81,7 @@ a finding can be turned into a regression test without re-running.")
         ;; variable reported as a fatal error: a harness bug must stop the run,
         ;; not be counted as a finding about the code under test.
         (when (typep c 'unbound-variable)
-          (sb-ext:exit :abort t :code 2))))))
+          (uiop:quit 2))))))
 
 ;;; --- invariants --------------------------------------------------------
 
@@ -289,4 +289,4 @@ beside it is worth less than it looks."
 
 (let ((bugs (progn (fuzz-state)
                    (if (fuzz-self-test) 0 1))))
-  (sb-ext:exit :abort t :code (if (zerop bugs) 0 1)))
+  (uiop:quit (if (zerop bugs) 0 1)))

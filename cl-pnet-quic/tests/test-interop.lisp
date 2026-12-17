@@ -224,4 +224,4 @@ the event loop on its own thread."
   (when ok
     (setf ok (run-ipv6-test)))
   (ignore-errors (cl-pnet-quic:quic-server-stop))
-  (sb-ext:exit :abort t :code (if ok 0 1)))
+  (uiop:quit (if ok 0 1)))

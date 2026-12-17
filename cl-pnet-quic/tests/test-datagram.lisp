@@ -147,4 +147,4 @@
   ;; whatever the last check returned.
   (= *fail* 0))
 
-(sb-ext:exit :abort t :code (if (run-datagram-test) 0 1))
+(uiop:quit (if (run-datagram-test) 0 1))

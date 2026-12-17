@@ -45,8 +45,12 @@ END is for a reassembly buffer whose fill pointer runs ahead of the
 contiguous bytes: a header that straddles the hole must count as truncated,
 not read the zeroes, which is what a bounded reader gets wrong if it only
 checks the vector's length."
+  ;; N comes straight from a decoded QUIC varint, which can be as large as
+  ;; 2^62-1 and therefore not a fixnum on 64-bit implementations. Declaring
+  ;; it FIXNUM lets the compiler drop the bignum representation check; CCL
+  ;; then treats the value as a corrupt immediate. Compare generically.
   (declare (type (vector (unsigned-byte 8)) buf) (type fixnum pos)
-           (type fixnum n) (type string what) (type fixnum end))
+           (type (integer 0) n) (type string what) (type fixnum end))
   (when (> (+ pos n) end)
     (error 'quic-frame-error
            :reason (format nil "~A needs ~A bytes at offset ~A, only ~A available"

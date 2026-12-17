@@ -153,4 +153,4 @@ looks like on the wire."
 ;;; test, and is not one. That has already cost an hour once.
 (let ((ok (run-0rtt-test)))
   (ignore-errors (cl-pnet-quic:quic-server-stop))
-  (sb-ext:exit :abort t :code (if ok 0 1)))
+  (uiop:quit (if ok 0 1)))

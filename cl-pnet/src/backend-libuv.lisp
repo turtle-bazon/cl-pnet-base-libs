@@ -444,21 +444,15 @@ already treat NIL as missing. No loop may be running at save time."
   (pushnew 'reset-loop-foreign-state-for-save sb-ext:*save-hooks*))
 
 (defvar *uv-loop-entry-mutex* (bt:make-lock)
-  "Serialises the loop's run entry - all of it, not just its claim.
+  "Serialises the loop's ownership state transitions.
 
-Held for the whole run. That is what orders one loop's exit against the next
-one's entry: the exit runs inside this same with-mutex, so a thread starting a
-fresh loop after a stop waits until the previous run has fully left uv_run and
-cleared its claims. Releasing at the check instead left exactly that window,
-and it is where the residual sig11s were - the old loop still inside uv_run's
-return path, the new one already inside uv_tcp_init, both touching the loop's
-handle queue. The mutex also makes the check a claim: two threads entering at
-the same instant both pass a check-then-set on a plain flag - the first sets
-it, the second has already read it clear - and then meet inside uv_async_init
-on the default loop, which is undefined behaviour and aborts far from any
-cause. One loop per process makes the entry singular anyway, so serialising it
-costs nothing but the wait, and the wait is bounded by the previous run having
-to end regardless.")
+Entry claims ownership under it, exit clears the ownership and stop request
+under it, and stop readers arm the stop request under it. Keeping the claim
+and the stop flag in one critical section prevents two races: two threads
+entering at once both passing a check-then-set on *UV-LOOP-RUNNING*, and a
+foreign stop re-arming *UV-STOP-REQUESTED* after the loop has cleared it.
+The uv_run call itself is outside the lock, because loop callbacks (including
+stop) run on this thread and must be able to inspect the same state.")
 
 (defvar *uv-loop-starting* nil
   "Whether a thread has claimed the loop's entry and not yet left it.
@@ -1484,45 +1478,60 @@ made before the handle exists is picked up when the loop starts."
   ;; replaces a dead process with no stack. Only for the singular default
   ;; loop: a per-thread build gives every thread its own, and there is
   ;; nothing to refuse.
-  (when (and (not *per-thread-loops-p*) *uv-loop-running*)
-    (error "CL-PNET:EVENT-LOOP-RUN entered while the event loop is already running on another thread. The loop is singular per process: serve every listener from the single run instead of starting another."))
   ;; Per-thread loop: create a new loop for this thread if needed.
   (when *per-thread-loops-p*
     (unless (uv-loop-created-p-for-thread)
       (setf (uv-loop-for-thread) (cl-plibuv:uv-loop-new)
             (uv-loop-created-p-for-thread) t)))
-  (setf *uv-loop-starting* t)
-  (unwind-protect
-       (progn
-         (ensure-stop-async)
-         (ensure-close-keepalive)
-         (ensure-close-pump)
-  ;; unwind-protect rather than a plain setf: a loop that leaves through an
-  ;; error must not go on claiming to run, or every later close would drain
-  ;; underneath it forever.
+  ;; Claim the loop as owned before touching any libuv state. Foreign threads
+  ;; use the owner pointer to decide whether they may init handles directly or
+  ;; must queue them for this loop's pump; with the pointer still NIL during
+  ;; entry, both threads ran uv_*_init on the default loop at once. The flag
+  ;; that exposes the loop to wait-for-loop-running is set only once uv_run is
+  ;; about to start, but the owner claim must cover the whole entry window.
+  ;;
+  ;; The claim and the stop/exit bookkeeping share a lock. Without it, a stop
+  ;; from another thread that races the loop leaving uv_run can re-arm
+  ;; *uv-stop-requested* after the loop has cleared it: the next run then
+  ;; consumes that stale flag and returns before dispatching anything.
   (let ((was *uv-loop-running*)
-        (was-thread *uv-loop-thread*))
-    ;; The pointer first, then the flag, then the check: the same order the
-    ;; libev backend keeps, so a stop landing anywhere in it is either seen by
-    ;; the check below or delivered by the send it also makes.
-    (setf *uv-loop-thread* (bt:current-thread))
-    (setf *uv-loop-running* t)
-    ;; A stop asked for while this thread was still starting: return at once
-    ;; rather than blocking on a stop that already happened.
-            (if *uv-stop-requested*
-                (setf *uv-stop-requested* nil
-                      *uv-loop-running* was
-                      *uv-loop-thread* was-thread)
-                (unwind-protect (cl-plibuv:uv-run (ensure-uv-loop) 0)
-                  (setf *uv-stop-requested* nil)
-                  (setf *uv-loop-running* was
-                        *uv-loop-thread* was-thread)))
-      ;; Keep the loop for reuse (don't delete - handles may still be open)
-      )))
-      ;; Clear the starting claim last, so a thread that fails its entry (an
-      ;; error in a handle init, say) does not leave the loop permanently
-      ;; "owned" with nobody in it - the next run must be able to start.
-      (setf *uv-loop-starting* nil))
+        (was-thread *uv-loop-thread*)
+        (stop-now nil))
+    (bt:with-lock-held (*uv-loop-entry-mutex*)
+      (when (and (not *per-thread-loops-p*)
+                 (or *uv-loop-running* *uv-loop-thread* *uv-loop-starting*))
+        (error "CL-PNET:EVENT-LOOP-RUN entered while the event loop is already running on another thread. The loop is singular per process: serve every listener from the single run instead of starting another."))
+      (setf *uv-loop-thread* (bt:current-thread)
+            *uv-loop-starting* t))
+    (unwind-protect
+         (progn
+           (ensure-stop-async)
+           (ensure-close-keepalive)
+           (ensure-close-pump)
+           ;; The flag is set once the entry handles exist, so a stop landing
+           ;; during the ensure calls has already armed *uv-stop-requested*
+           ;; and is honored by the check below. The check and the transition
+           ;; to running are atomic with respect to stop's arming.
+           (bt:with-lock-held (*uv-loop-entry-mutex*)
+             (if *uv-stop-requested*
+                 (setf *uv-stop-requested* nil
+                       stop-now t)
+                 (setf *uv-loop-running* t)))
+           (unless stop-now
+             (unwind-protect (cl-plibuv:uv-run (ensure-uv-loop) 0)
+               (bt:with-lock-held (*uv-loop-entry-mutex*)
+                 (setf *uv-loop-running* was
+                       *uv-stop-requested* nil)))))
+      ;; Clear every claim on the way out, including when a handle init
+      ;; signals or an early stop consumes the request: otherwise the next run
+      ;; finds the loop owned by a thread that no longer exists. Clearing the
+      ;; stop flag under the lock prevents a concurrent stop from re-arming it
+      ;; after this loop has gone.
+      (bt:with-lock-held (*uv-loop-entry-mutex*)
+        (setf *uv-loop-running* was
+              *uv-loop-thread* was-thread
+              *uv-stop-requested* nil
+              *uv-loop-starting* nil)))))
 
 (defun event-loop-run-once/libuv ()
   "Run the event loop once (non-blocking)."
@@ -1544,40 +1553,45 @@ made before the handle exists is picked up when the loop starts."
     ;; once, and a server that binds and never dispatches reads like a watcher
     ;; bug and is not one.
     (*uv-loop-running*
-     (setf *uv-stop-requested* t)
-     ;; Send only if created: the run entry creates it before setting the flag
-     ;; this branch tests, in that order on its own thread, so a running loop
-     ;; implies it exists. Creating it here instead would init from a foreign
-     ;; thread potentially concurrent with the entry doing the same.
-     (when *uv-stop-async*
-       (cl-plibuv:uv-async-send *uv-stop-async*))
-     (cl-plibuv:uv-stop (ensure-uv-loop))
-     ;; And send until it lands: one send is a hint, not a delivery. A loop
-     ;; whose poller is mid-cycle when the async fires can consume the wakeup in
-     ;; a phase where the stop flag is not tested, and the run then blocks again
-     ;; with nobody left to send - the join hangs with the loop still marked
-     ;; running. So the flag is re-armed before every repeat: the stop callback
-     ;; consumes it, and an unconsumed flag makes a repeat send a no-op that only
-     ;; looks like progress. libuv coalesces sends on one handle, so repeating is
-     ;; cheap; the loop clearing the running flag itself ends the repetition.
-     ;; Repeat only while the loop is still running, and re-check the flag
-     ;; before arming it: a run that has already left uv_run does not want a
-     ;; stop, and an armed flag makes the NEXT run return at once - which is a
-     ;; loop that binds and never dispatches. The entry's unwind-protect
-     ;; clearing the flag on the way out is the other half; this is the half
-     ;; that keeps a slow responder from re-arming behind a departed loop.
-     (loop repeat 200
-           while (and *uv-loop-running* (null *uv-stop-requested*)
-                      *uv-stop-async*)
-           do (sleep 0.01)
-              (when (and *uv-loop-running* (null *uv-stop-requested*))
-                (setf *uv-stop-requested* t)
-                (cl-plibuv:uv-async-send *uv-stop-async*))))
+     ;; Only the loop's own thread may call UV-STOP: uv_stop sets a persistent
+     ;; flag in the C loop, and a foreign call that lands just after uv_run has
+     ;; returned leaves that flag armed for the NEXT run, which then returns
+     ;; without dispatching anything. A foreign caller asks through the async
+     ;; wakeup; uv-stop-async-cb calls uv_stop on the loop's thread.
+     (let ((on-loop (on-uv-loop-thread-p))
+           (armed (bt:with-lock-held (*uv-loop-entry-mutex*)
+                    (when *uv-loop-running*
+                      (setf *uv-stop-requested* t)
+                      t))))
+       (when armed
+         (if on-loop
+             (cl-plibuv:uv-stop (ensure-uv-loop))
+             (progn
+               ;; Send only if created: the run entry creates it before setting
+               ;; the flag this branch tests, in that order on its own thread,
+               ;; so a running loop implies it exists. Creating it here instead
+               ;; would init from a foreign thread potentially concurrent with
+               ;; the entry doing the same.
+               (when *uv-stop-async*
+                 (cl-plibuv:uv-async-send *uv-stop-async*))
+               ;; Send until the loop exits: one send is a hint, not a
+               ;; delivery. Re-arm the request under the lock the loop uses to
+               ;; clear its state, so a stop can never be armed behind an
+               ;; already-exited loop.
+               (loop repeat 200
+                     while (bt:with-lock-held (*uv-loop-entry-mutex*)
+                             (when (and *uv-loop-running* *uv-stop-async*)
+                               (setf *uv-stop-requested* t)
+                               t))
+                     do (cl-plibuv:uv-async-send *uv-stop-async*)
+                        (sleep 0.01)))))))
     ;; Starting: arm the entry check, and attempt the send the same way. The
-    ;; entry checks the flag after the async exists, so a stop landing in
-    ;; between is still delivered; one landing before is seen by the check.
+    ;; entry checks the flag under the same lock, so a stop landing in between
+    ;; is still delivered; one landing before is seen by the check.
     (*uv-loop-thread*
-     (setf *uv-stop-requested* t)
+     (bt:with-lock-held (*uv-loop-entry-mutex*)
+       (when *uv-loop-thread*
+         (setf *uv-stop-requested* t)))
      (when *uv-stop-async*
        (cl-plibuv:uv-async-send *uv-stop-async*)))))
 

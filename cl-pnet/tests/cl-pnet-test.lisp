@@ -843,6 +843,16 @@ a libuv handle that uv_fileno has to be asked."
                         optval optlen))
                 (/= 0 (cffi:mem-ref optval :int)))))))
 
+(defun thread-dead-p (thread &optional (tries 200))
+  "True once THREAD is no longer alive, waiting up to TRIES 10ms polls.
+
+Bordeaux-threads on CCL and ECL can report a joined thread as still alive
+for a moment, so an immediate check after JOIN-THREAD is a race."
+  (loop repeat tries
+        until (not (bt:thread-alive-p thread))
+        do (sleep 0.01))
+  (not (bt:thread-alive-p thread)))
+
 (defun wait-for-loop-running (&key (tries 500))
   "Wait until the loop thread has entered, or give up after TRIES polls.
 
@@ -1394,7 +1404,7 @@ not about the stop."
                    "the loop returned before anything asked it to")
                (cl-pnet:event-loop-stop)
                (sleep 0.4)
-               (is (not (bt:thread-alive-p loop-thread))
+               (is (thread-dead-p loop-thread)
                    "a stop from another thread did not stop the loop"))
           (cl-pnet:timer-stop timer)
           (when (bt:thread-alive-p loop-thread)
@@ -1503,7 +1513,7 @@ async's creation, and the immediate close below races the close keepalive's."
           (when (bt:thread-alive-p loop-thread)
             (cl-pnet:event-loop-stop))
           (bt:join-thread loop-thread))
-        (is (not (bt:thread-alive-p loop-thread))
+        (is (thread-dead-p loop-thread)
             (format nil "round ~D: the loop thread outlived its stop"
                     (1+ round)))))))
 
@@ -1589,12 +1599,10 @@ caught that three times before."
                                       :name "empty-after-refusal")))
     (unwind-protect
          (progn
-           (sleep 0.4)
-           (is (bt:thread-alive-p empty-thread)
+           (is (wait-for-loop-running)
                "the loop returned on its own after a refused connect")
            (cl-pnet:event-loop-stop)
-           (sleep 0.4)
-           (is (not (bt:thread-alive-p empty-thread))
+           (is (thread-dead-p empty-thread)
                "the loop did not stop after a refused connect"))
       (when (bt:thread-alive-p empty-thread)
         (cl-pnet:event-loop-stop))
@@ -1679,7 +1687,7 @@ so only a stop does.)"
                "a loop with nothing registered returned on its own")
            (cl-pnet:event-loop-stop)
            (sleep 0.4)
-           (is (not (bt:thread-alive-p loop-thread))
+           (is (thread-dead-p loop-thread)
                "a stop from another thread did not stop an empty loop"))
       (when (bt:thread-alive-p loop-thread)
         (cl-pnet:event-loop-stop))
@@ -1850,7 +1858,7 @@ what proves the refusal touched nothing."
                "the refusal disturbed the running loop")
            (cl-pnet:event-loop-stop)
            (sleep 0.5)
-           (is (not (bt:thread-alive-p loop-thread))
+           (is (thread-dead-p loop-thread)
                "the loop is still running after stop")
            (bt:join-thread loop-thread))
       (when (bt:thread-alive-p loop-thread)
@@ -1942,7 +1950,7 @@ without testing anything. Public API only, so both backends run it."
                                round (length got))))))))
             (cl-pnet:event-loop-stop)
             (sleep 0.5)
-            (is (not (bt:thread-alive-p loop-thread))
+            (is (thread-dead-p loop-thread)
                 "the loop is still running after stop")
             (bt:join-thread loop-thread))
           (dolist (c client-conns) (cl-pnet:close-connection c))
@@ -2002,7 +2010,7 @@ only, so both backends run it."
                  (cl-pnet:close-udp-socket srv)
                  (cl-pnet:event-loop-stop)
                  (sleep 0.5)
-                 (is (not (bt:thread-alive-p loop-thread))
+                 (is (thread-dead-p loop-thread)
                      "the loop is still running after stop")
                  (bt:join-thread loop-thread))
             (when (bt:thread-alive-p loop-thread)
@@ -2088,7 +2096,7 @@ stop must leave a dead thread, which is what a corrupted loop cannot do."
                  (pass (format nil "round ~D echoed" (1+ round))))))
         (cl-pnet:event-loop-stop)
         (sleep 0.5)
-        (is (not (bt:thread-alive-p loop-thread))
+        (is (thread-dead-p loop-thread)
             "the loop is still running after stop")
         (bt:join-thread loop-thread))
       (cl-pnet:close-listener listener)
@@ -2151,7 +2159,7 @@ fails loudly instead of hanging the suite. Public API only, both backends."
                      (cdr (counts))))
             (cl-pnet:event-loop-stop)
             (sleep 0.5)
-            (is (not (bt:thread-alive-p loop-thread))
+            (is (thread-dead-p loop-thread)
                 "the loop is still running after stop")
             (bt:join-thread loop-thread))
           (dolist (c clients) (when c (cl-pnet:close-connection c)))
@@ -2211,7 +2219,7 @@ pick an order instead of testing both. Public API only, both backends."
                      (bt:with-lock-held (lock) errors)))
             (cl-pnet:event-loop-stop)
             (sleep 0.5)
-            (is (not (bt:thread-alive-p loop-thread))
+            (is (thread-dead-p loop-thread)
                 "the loop is still running after stop")
             (bt:join-thread loop-thread))
           (cl-pnet:close-listener listener)
@@ -2262,7 +2270,7 @@ the suite. Public API only, both backends."
                        "round ~A: echo ~A differs" round got))))
           (cl-pnet:event-loop-stop)
           (sleep 0.5)
-          (is (not (bt:thread-alive-p loop-thread))
+          (is (thread-dead-p loop-thread)
               "the loop is still running after stop")
           (bt:join-thread loop-thread))
         (cl-pnet:close-udp-socket cli)
@@ -2412,7 +2420,7 @@ shared one. Public API only, both backends."
                        "re-arm to :fresh kept the shared plist ~S" old-shared)))))
         (cl-pnet:event-loop-stop)
         (sleep 0.5)
-        (is (not (bt:thread-alive-p loop-thread))
+        (is (thread-dead-p loop-thread)
             "the loop is still running after stop")
         (bt:join-thread loop-thread))
       (cl-pnet:close-udp-socket cli)

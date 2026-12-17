@@ -179,6 +179,6 @@ spurious 'truncated' error on the NEXT frame rather than as a crash."
 
 (defun run-fuzz-test ()
   (let ((n (or (uiop:getenv "FUZZ-ITERATIONS") "300")))
-    (sb-ext:exit :abort t :code (if (zerop (fuzz-parsers (parse-integer n))) 0 1))))
+    (uiop:quit (if (zerop (fuzz-parsers (parse-integer n))) 0 1))))
 
 (run-fuzz-test)

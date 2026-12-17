@@ -282,7 +282,11 @@ queued and the loop is woken; the loop drains the queue each iteration."
       (declare (type (simple-array (unsigned-byte 8) (*)) data)
                (type fixnum index))
       (sb-kernel:copy-ub8-to-system-area
-       data (+ index start) (sb-sys:int-sap (cffi:pointer-address ptr)) 0 len))))
+       data (+ index start) (sb-sys:int-sap (cffi:pointer-address ptr)) 0 len))
+    #-sbcl
+    (dotimes (i len)
+      (setf (cffi:mem-aref ptr :unsigned-char i)
+            (aref source (+ start i))))))
 
 (defun %puma-copy-foreign-to-octets (buffer n)
   "BUFFER's first N octets as a fresh vector: the read array's fallback

@@ -1,5 +1,5 @@
 ;;; QUIC Test Suite
-;;; Uses SBCL semaphores for reliable async synchronization.
+;;; Uses bordeaux-threads semaphores for portable async synchronization.
 
 (load (merge-pathnames "../../cl-pnet/tests/pnet-backend.lisp"
                        (make-pathname :name nil :type nil :defaults *load-truename*)))
@@ -25,20 +25,20 @@
       (progn (incf *fail*) (format t "  FAIL ~A  ~A~%" name detail)))
   (force-output))
 
-(defun wait-for-signal (sem &optional (timeout 10))
+(defun suite-wait-for-signal (sem &optional (timeout 10))
   "Wait on SEM up to TIMEOUT seconds. Returns T if signaled, NIL on timeout."
-  (sb-thread:wait-on-semaphore sem :timeout timeout))
+  (bordeaux-threads:wait-on-semaphore sem :timeout timeout))
 
 (defun make-signaling-callback ()
   "Returns (values sem result-cell callback).
    SEM is signaled when callback fires. RESULT-CELL holds (data)."
-  (let ((sem (sb-thread:make-semaphore :count 0))
+  (let ((sem (bordeaux-threads:make-semaphore :count 0))
         (cell (list nil)))
     (values sem cell
             (lambda (c sid data)
               (declare (ignore c sid))
               (setf (car cell) data)
-              (sb-thread:signal-semaphore sem)))))
+              (bordeaux-threads:signal-semaphore sem)))))
 
 (defun suite-find-server-conn ()
   "The server-side connection for the client we just connected."
@@ -81,7 +81,7 @@ callback, so poll the connection state."
         (flexi-streams:string-to-octets "Hello from server!" :external-format :latin-1)
         :fin t)
       (check 'server-to-client-stream
-             (and (wait-for-signal sem 5) (car cell))
+             (and (suite-wait-for-signal sem 5) (car cell))
              "timeout")))
   (when server-conn
     (multiple-value-bind (sem cell cb) (make-signaling-callback)
@@ -90,7 +90,7 @@ callback, so poll the connection state."
         (flexi-streams:string-to-octets "Hello from client!" :external-format :latin-1)
         :fin t)
       (check 'client-to-server-stream
-             (and (wait-for-signal sem 5) (car cell))
+             (and (suite-wait-for-signal sem 5) (car cell))
              "timeout")))
   (when server-conn
     (multiple-value-bind (sem cell cb) (make-signaling-callback)
@@ -98,7 +98,7 @@ callback, so poll the connection state."
       (let ((big (make-array 2048 :element-type '(unsigned-byte 8))))
         (dotimes (i 2048) (setf (aref big i) (mod i 256)))
         (cl-pnet-quic:quic-server-send-data server-conn 8 big :fin t)
-        (let ((got (and (wait-for-signal sem 10) (car cell))))
+        (let ((got (and (suite-wait-for-signal sem 10) (car cell))))
           (check 'large-payload
                  (and got (= (length got) 2048))
                  (format nil "got ~A bytes" (if got (length got) 0)))))))
@@ -108,7 +108,7 @@ callback, so poll the connection state."
       (let ((big (make-array 2048 :element-type '(unsigned-byte 8))))
         (dotimes (i 2048) (setf (aref big i) (mod (+ i 128) 256)))
         (cl-pnet-quic:quic-client-send-data conn 12 big :fin t)
-        (let ((got (and (wait-for-signal sem 10) (car cell))))
+        (let ((got (and (suite-wait-for-signal sem 10) (car cell))))
           (check 'large-payload-reverse
                  (and got (= (length got) 2048))
                  (format nil "got ~A bytes" (if got (length got) 0))))))))
@@ -124,8 +124,8 @@ callback, so poll the connection state."
                       ((= sid 20) (funcall cb20 c sid data)))))
         (cl-pnet-quic:quic-client-send-data conn 16 #(65 66) :fin t)
         (cl-pnet-quic:quic-client-send-data conn 20 #(67 68) :fin t)
-        (let ((s16 (and (wait-for-signal sem16 5) (car cell16)))
-              (s20 (and (wait-for-signal sem20 5) (car cell20))))
+        (let ((s16 (and (suite-wait-for-signal sem16 5) (car cell16)))
+              (s20 (and (suite-wait-for-signal sem20 5) (car cell20))))
           (check 'multiple-streams
                  (and s16 s20 (= (length s16) 2) (= (length s20) 2))
                  "timeout"))))))
@@ -223,4 +223,4 @@ run does."
   (force-output)
   (= *fail* 0))
 
-(sb-ext:exit :abort t :code (if (run-tests) 0 1))
+(uiop:quit (if (run-tests) 0 1))

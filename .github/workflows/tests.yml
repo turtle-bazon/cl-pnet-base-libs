@@ -14,82 +14,170 @@ concurrency:
 
 jobs:
   core-and-tls:
-    name: Core + TLS (${{ matrix.backend }})
+    name: Core + TLS (${{ matrix.lisp }}, ${{ matrix.backend }})
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
+        lisp: [sbcl, ccl, ecl]
         backend: [puma, libev, libuv]
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install system dependencies and SBCL 2.6.7
+      - name: Install system dependencies and Lisp
         run: |
           sudo apt-get update
-          sudo apt-get install -y libev4 libev-dev libuv1 libuv1-dev openssl bzip2
-          curl -fsSL https://downloads.sourceforge.net/project/sbcl/sbcl/2.6.7/sbcl-2.6.7-x86-64-linux-binary.tar.bz2 -o "$RUNNER_TEMP/sbcl.tar.bz2"
-          tar -xjf "$RUNNER_TEMP/sbcl.tar.bz2" -C "$RUNNER_TEMP"
-          cd "$RUNNER_TEMP/sbcl-2.6.7-x86-64-linux"
-          sudo ./install.sh
-          sbcl --version
+          sudo apt-get install -y libev-dev libuv1-dev openssl bzip2 curl
+          case "${{ matrix.lisp }}" in
+            sbcl)
+              curl -fsSL https://downloads.sourceforge.net/project/sbcl/sbcl/2.6.7/sbcl-2.6.7-x86-64-linux-binary.tar.bz2 -o "$RUNNER_TEMP/sbcl.tar.bz2"
+              tar -xjf "$RUNNER_TEMP/sbcl.tar.bz2" -C "$RUNNER_TEMP"
+              (cd "$RUNNER_TEMP/sbcl-2.6.7-x86-64-linux" && sudo ./install.sh)
+              echo "LISP_BIN=sbcl" >> "$GITHUB_ENV"
+              ;;
+            ccl)
+              curl -fsSL https://github.com/Clozure/ccl/releases/download/v1.14/ccl-1.14-linuxx86.tar.gz -o "$RUNNER_TEMP/ccl.tar.gz"
+              tar -xzf "$RUNNER_TEMP/ccl.tar.gz" -C "$RUNNER_TEMP"
+              echo "CCL_DEFAULT_DIRECTORY=$RUNNER_TEMP/ccl" >> "$GITHUB_ENV"
+              echo "LISP_BIN=$RUNNER_TEMP/ccl/lx86cl64" >> "$GITHUB_ENV"
+              ;;
+            ecl)
+              sudo apt-get install -y ecl
+              echo "LISP_BIN=ecl" >> "$GITHUB_ENV"
+              ;;
+          esac
 
       - name: Install Quicklisp and bazon-public dist
         run: |
           curl -fsSL https://beta.quicklisp.org/quicklisp.lisp -o "$RUNNER_TEMP/quicklisp.lisp"
-          sbcl --non-interactive --load "$RUNNER_TEMP/quicklisp.lisp" \
-            --eval '(quicklisp-quickstart:install)'
-          sbcl --non-interactive --load "$HOME/quicklisp/setup.lisp" \
-            --eval '(ql-dist:install-dist "http://packages.bazon.ru/ql/bazon-public.txt" :prompt nil)'
+          case "${{ matrix.lisp }}" in
+            sbcl)
+              sbcl --non-interactive --load "$RUNNER_TEMP/quicklisp.lisp" \
+                --eval '(quicklisp-quickstart:install)'
+              sbcl --non-interactive --load "$HOME/quicklisp/setup.lisp" \
+                --eval '(ql-dist:install-dist "http://packages.bazon.ru/ql/bazon-public.txt" :prompt nil)'
+              ;;
+            ccl)
+              "$LISP_BIN" -n --batch --load "$RUNNER_TEMP/quicklisp.lisp" \
+                --eval '(quicklisp-quickstart:install)' --eval '(ccl:quit)'
+              "$LISP_BIN" -n --batch --load "$HOME/quicklisp/setup.lisp" \
+                --eval '(ql-dist:install-dist "http://packages.bazon.ru/ql/bazon-public.txt" :prompt nil)' \
+                --eval '(ccl:quit)'
+              ;;
+            ecl)
+              ecl --norc --load "$RUNNER_TEMP/quicklisp.lisp" \
+                --eval '(quicklisp-quickstart:install)' --eval '(ext:quit 0)'
+              ecl --norc --load "$HOME/quicklisp/setup.lisp" \
+                --eval '(ql-dist:install-dist "http://packages.bazon.ru/ql/bazon-public.txt" :prompt nil)' \
+                --eval '(ext:quit 0)'
+              ;;
+          esac
 
       - name: Preload Quicklisp dependencies
         run: |
-          sbcl --dynamic-space-size 4096 --non-interactive --load "$HOME/quicklisp/setup.lisp" \
-            --eval '(ql:quickload (list :cffi :cl-ssl :cl-cht :ironclad-unsafe :bordeaux-threads :flexi-streams :trivial-gray-streams :static-vectors :fiveam :metabang-bind) :silent t)'
+          LOAD='(ql:quickload (list :cffi :cl-ssl :cl-cht :ironclad-unsafe :bordeaux-threads :flexi-streams :trivial-gray-streams :static-vectors :fiveam :metabang-bind) :silent t)'
+          case "${{ matrix.lisp }}" in
+            sbcl)
+              "$LISP_BIN" --dynamic-space-size 4096 --non-interactive --load "$HOME/quicklisp/setup.lisp" --eval "$LOAD"
+              ;;
+            ccl)
+              "$LISP_BIN" -n --batch --load "$HOME/quicklisp/setup.lisp" --eval "$LOAD" --eval '(ccl:quit)'
+              ;;
+            ecl)
+              "$LISP_BIN" --norc --load "$HOME/quicklisp/setup.lisp" --eval "$LOAD" --eval '(ext:quit 0)'
+              ;;
+          esac
 
       - name: Run tests
         env:
           PNET_BACKEND: ${{ matrix.backend }}
           SSL_BACKEND: lisp
-        run: make test-pnet-${{ matrix.backend }} test-pnet-tls check-no-leaks
+        run: |
+          make test-pnet-${{ matrix.backend }} test-pnet-tls check-no-leaks LISP="$LISP_BIN"
 
   quic:
-    name: QUIC
+    name: QUIC (${{ matrix.lisp }})
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        lisp: [sbcl, ccl, ecl]
     env:
       PNET_BACKEND: puma
       SSL_BACKEND: lisp
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install system dependencies and SBCL 2.6.7
+      - name: Install system dependencies and Lisp
         run: |
           sudo apt-get update
-          sudo apt-get install -y libev4 libev-dev libuv1 libuv1-dev openssl bzip2
-          curl -fsSL https://downloads.sourceforge.net/project/sbcl/sbcl/2.6.7/sbcl-2.6.7-x86-64-linux-binary.tar.bz2 -o "$RUNNER_TEMP/sbcl.tar.bz2"
-          tar -xjf "$RUNNER_TEMP/sbcl.tar.bz2" -C "$RUNNER_TEMP"
-          cd "$RUNNER_TEMP/sbcl-2.6.7-x86-64-linux"
-          sudo ./install.sh
-          sbcl --version
+          sudo apt-get install -y libev-dev libuv1-dev openssl bzip2 curl
+          case "${{ matrix.lisp }}" in
+            sbcl)
+              curl -fsSL https://downloads.sourceforge.net/project/sbcl/sbcl/2.6.7/sbcl-2.6.7-x86-64-linux-binary.tar.bz2 -o "$RUNNER_TEMP/sbcl.tar.bz2"
+              tar -xjf "$RUNNER_TEMP/sbcl.tar.bz2" -C "$RUNNER_TEMP"
+              (cd "$RUNNER_TEMP/sbcl-2.6.7-x86-64-linux" && sudo ./install.sh)
+              echo "LISP_BIN=sbcl" >> "$GITHUB_ENV"
+              ;;
+            ccl)
+              curl -fsSL https://github.com/Clozure/ccl/releases/download/v1.14/ccl-1.14-linuxx86.tar.gz -o "$RUNNER_TEMP/ccl.tar.gz"
+              tar -xzf "$RUNNER_TEMP/ccl.tar.gz" -C "$RUNNER_TEMP"
+              echo "CCL_DEFAULT_DIRECTORY=$RUNNER_TEMP/ccl" >> "$GITHUB_ENV"
+              echo "LISP_BIN=$RUNNER_TEMP/ccl/lx86cl64" >> "$GITHUB_ENV"
+              ;;
+            ecl)
+              sudo apt-get install -y ecl
+              echo "LISP_BIN=ecl" >> "$GITHUB_ENV"
+              ;;
+          esac
 
       - name: Install Quicklisp and bazon-public dist
         run: |
           curl -fsSL https://beta.quicklisp.org/quicklisp.lisp -o "$RUNNER_TEMP/quicklisp.lisp"
-          sbcl --non-interactive --load "$RUNNER_TEMP/quicklisp.lisp" \
-            --eval '(quicklisp-quickstart:install)'
-          sbcl --non-interactive --load "$HOME/quicklisp/setup.lisp" \
-            --eval '(ql-dist:install-dist "http://packages.bazon.ru/ql/bazon-public.txt" :prompt nil)'
+          case "${{ matrix.lisp }}" in
+            sbcl)
+              sbcl --non-interactive --load "$RUNNER_TEMP/quicklisp.lisp" \
+                --eval '(quicklisp-quickstart:install)'
+              sbcl --non-interactive --load "$HOME/quicklisp/setup.lisp" \
+                --eval '(ql-dist:install-dist "http://packages.bazon.ru/ql/bazon-public.txt" :prompt nil)'
+              ;;
+            ccl)
+              "$LISP_BIN" -n --batch --load "$RUNNER_TEMP/quicklisp.lisp" \
+                --eval '(quicklisp-quickstart:install)' --eval '(ccl:quit)'
+              "$LISP_BIN" -n --batch --load "$HOME/quicklisp/setup.lisp" \
+                --eval '(ql-dist:install-dist "http://packages.bazon.ru/ql/bazon-public.txt" :prompt nil)' \
+                --eval '(ccl:quit)'
+              ;;
+            ecl)
+              ecl --norc --load "$RUNNER_TEMP/quicklisp.lisp" \
+                --eval '(quicklisp-quickstart:install)' --eval '(ext:quit 0)'
+              ecl --norc --load "$HOME/quicklisp/setup.lisp" \
+                --eval '(ql-dist:install-dist "http://packages.bazon.ru/ql/bazon-public.txt" :prompt nil)' \
+                --eval '(ext:quit 0)'
+              ;;
+          esac
 
       - name: Preload Quicklisp dependencies
         run: |
-          sbcl --dynamic-space-size 4096 --non-interactive --load "$HOME/quicklisp/setup.lisp" \
-            --eval '(ql:quickload (list :cffi :cl-ssl :cl-cht :ironclad-unsafe :bordeaux-threads :flexi-streams :trivial-gray-streams :static-vectors :fiveam :metabang-bind) :silent t)'
+          LOAD='(ql:quickload (list :cffi :cl-ssl :cl-cht :ironclad-unsafe :bordeaux-threads :flexi-streams :trivial-gray-streams :static-vectors :fiveam :metabang-bind) :silent t)'
+          case "${{ matrix.lisp }}" in
+            sbcl)
+              "$LISP_BIN" --dynamic-space-size 4096 --non-interactive --load "$HOME/quicklisp/setup.lisp" --eval "$LOAD"
+              ;;
+            ccl)
+              "$LISP_BIN" -n --batch --load "$HOME/quicklisp/setup.lisp" --eval "$LOAD" --eval '(ccl:quit)'
+              ;;
+            ecl)
+              "$LISP_BIN" --norc --load "$HOME/quicklisp/setup.lisp" --eval "$LOAD" --eval '(ext:quit 0)'
+              ;;
+          esac
 
       - name: Run QUIC tests
         run: |
           make test-quic-core test-quic-extra test-datagram \
-            test-fuzz test-fuzz-parsers
+            test-fuzz test-fuzz-parsers LISP="$LISP_BIN"
 
       - name: Check for leaked processes and ports
-        run: make check-no-leaks
+        run: make check-no-leaks LISP="$LISP_BIN"

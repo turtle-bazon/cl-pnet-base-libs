@@ -956,11 +956,12 @@ may be the earliest one it has, is seen."
           ;; removed the fd altogether reads NIL here, which is also what
           ;; FD-CONN-OF returns then.)
           (let* ((conn (and entry (fd-entry-conn entry)))
-                          (arr (or (ev-handle-read-array handle)
-                           (setf (ev-handle-read-array handle)
-                                 (make-array +read-array-initial-size+
-                                             :element-type '(unsigned-byte 8)
-                                             :fill-pointer t :adjustable t))))
+                 (buf (ev-handle-buf handle))
+                 (arr (or (ev-handle-read-array handle)
+                          (setf (ev-handle-read-array handle)
+                                (make-array +read-array-initial-size+
+                                            :element-type '(unsigned-byte 8)
+                                            :fill-pointer t :adjustable t))))
                  ;; Arm the quick ACK BEFORE the read, not after.  The
                  ;; segment this read picks up is acknowledged by the
                  ;; kernel's receive path, so a flag set once the callback
@@ -969,15 +970,7 @@ may be the earliest one it has, is seen."
                  ;; the delayed-ACK timer.
                  (n (progn
                       (ensure-read-array-capacity arr *read-buffer-size*)
-                      (multiple-value-bind (data index)
-                          (sb-kernel:%data-vector-and-index arr 0)
-                        (declare (ignore index))
-                        (sb-sys:with-pinned-objects (data)
-                          (cl-pnet-sockets:c-recv
-                           fd
-                           (cffi:make-pointer
-                            (sb-sys:sap-int (sb-sys:vector-sap data)))
-                           *read-buffer-size* 0))))))
+                      (%recv-into-array arr fd *read-buffer-size* buf))))
             (unless conn
               ;; The connection was closed while its watcher was still
               ;; armed.  The read is on a socket nobody owns any more, and

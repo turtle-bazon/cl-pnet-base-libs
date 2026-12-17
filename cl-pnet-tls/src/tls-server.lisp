@@ -290,6 +290,7 @@ it. HANDLER-BIND runs before the stack unwinds, so the backtrace taken here is
 the stack the error happened on and not the stack this function is running in."
   (when (tls-server-debug-enabled server)
     (format *error-output* "~&TLS: ~A~%" e)
+    #+sbcl
     (dolist (frame (sb-debug:backtrace 16))
       (format *error-output* "   ~A~%" frame))
     (force-output *error-output*)))

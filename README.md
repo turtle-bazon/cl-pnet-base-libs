@@ -76,7 +76,7 @@ The same `pushnew` works before a standalone ASDF load:
 (asdf:load-system "cl-pnet")
 ```
 
-Each backend must use a separate SBCL process and a clean ASDF fasl cache; the
+Each backend must use a separate Lisp process and a clean ASDF fasl cache; the
 cache path is not keyed by features.
 
 The `test-pnet-libev`, `test-pnet-puma`, and `test-pnet-libuv` targets select
@@ -151,28 +151,6 @@ Point ASDF at this repository tree via its source registry, e.g.
 then load systems by name. No Quicklisp local-project setup or
 `system-index.txt` is required. The test helper `cl-pnet/tests/pnet-backend.lisp`
 does this automatically and selects the backend from `PNET_BACKEND`.
-
-## Tests
-
-Run `make test` for the full suite. Available targets:
-
-| Target | Description |
-|---|---|
-| `test` | Run the full test suite, including the leak check |
-| `test-certs` | Generate test certificates with `openssl` |
-| `test-pnet-libev` | `cl-pnet` contract and libev backend tests |
-| `test-pnet-puma` | `cl-pnet` contract and puma backend tests |
-| `test-pnet-libuv` | `cl-pnet` contract and libuv backend tests |
-| `test-pnet-tls` | `cl-pnet-tls` tests |
-| `test-pnet-tls-libuv-ssl-ffi` | `cl-pnet-tls` tests on the libuv and OpenSSL FFI backends |
-| `test-quic-core` | QUIC core transport tests |
-| `test-quic-extra` | Additional QUIC protocol suites: interop, 0-RTT, key update, mTLS, and smoke |
-| `test-datagram` | QUIC DATAGRAM frame tests |
-| `test-fuzz` | QUIC state-machine fuzz tests |
-| `test-fuzz-parsers` | QUIC parser fuzz tests |
-| `check-no-leaks` | Check for leftover SBCL processes and ports |
-| `clean-cache` | Remove compiled FASLs |
-| `clean` | Remove the build directory |
 
 ## License
 

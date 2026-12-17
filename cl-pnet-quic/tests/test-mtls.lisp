@@ -162,8 +162,8 @@ should accept it. Returns the client connection."
 ;;; and the next run in the same working tree then talks to a stale server
 ;;; instead of this one - which looks exactly like a defect in the code under
 ;;; test, and is not one. That has already cost an hour once.
-(sb-ext:exit :abort t :code
-             (if (unwind-protect
-                      (run-mtls-test)
-                    (ignore-errors (cl-pnet-quic:quic-server-stop)))
-                 0 1))
+(uiop:quit
+ (if (unwind-protect
+          (run-mtls-test)
+        (ignore-errors (cl-pnet-quic:quic-server-stop)))
+     0 1))

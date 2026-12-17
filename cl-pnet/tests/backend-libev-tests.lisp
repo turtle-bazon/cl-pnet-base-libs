@@ -90,9 +90,9 @@ real loop state."
            (loop repeat 300
                  while (bt:thread-alive-p done)
                  do (sleep 0.01))
-           (is (not (bt:thread-alive-p done))
+           (is (thread-dead-p done)
                "request-stop-from-elsewhere deadlocked on its own shard lock")
-           (when (not (bt:thread-alive-p done))
+           (when (thread-dead-p done)
              (bt:join-thread done)))
       (setf cl-pnet::*ev-loop-running-table* saved-running
             cl-pnet::*ev-stop-requested-table* saved-requested

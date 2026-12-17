@@ -128,7 +128,7 @@
         (format t "Server stopped.~%")))
   (serious-condition (c)
     (format t "~%=== TEST FAILED: ~A ===~%" c)
-    (sb-debug:print-backtrace :stream *error-output*)))
+    #+sbcl (sb-debug:print-backtrace :stream *error-output*)))
   (ignore-errors (cl-pnet-quic:quic-server-stop)))
 
 ;;; Token validation test

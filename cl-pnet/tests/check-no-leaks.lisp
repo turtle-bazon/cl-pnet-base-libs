@@ -35,12 +35,9 @@
   (force-output))
 
 (defun port-args ()
-  "The ports from the command line, ignoring the -- that separates them.
-
-SB-POSIX-ARGV keeps the separator, so parsing everything in it signals on the
-first argument; the numbers are the ones that parse."
+  "The ports from the command line, ignoring arguments that are not numbers."
   (let ((ports nil))
-    (dolist (arg (rest sb-ext:*posix-argv*))
+    (dolist (arg (uiop:command-line-arguments))
       (handler-case (push (parse-integer arg) ports)
         (error () nil)))
     (nreverse ports)))
@@ -67,10 +64,10 @@ first argument; the numbers are the ones that parse."
     (if held
         (progn
           (say "FAIL: something is still listening on ~{~D~^, ~}" held)
-          (sb-ext:exit :abort t :code 1))
+          (uiop:quit 1))
         (progn
           (say "PASS: nothing is listening on ~D suite port~:P"
                (length ports) (length ports))
-          (sb-ext:exit :abort t :code 0)))))
+          (uiop:quit 0)))))
 
 (main)

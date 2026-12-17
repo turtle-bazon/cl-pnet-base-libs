@@ -127,9 +127,11 @@ half-written value.")
 (defun run-timeout-outlived ()
   "A client that outlives its handshake timeout stays ready.
 
-The timer is a handshake deadline; once :ready it must be disarmed. With a
-one-second timeout and two and a half seconds of healthy life, any armed
-timer fails the client spuriously - which is exactly what this used to do."
+The timer is a handshake deadline; once :ready it must be disarmed. The
+handshake itself is pure-Lisp crypto and can take a couple of seconds on a
+slow implementation such as ECL, so give it five seconds, then stay healthy
+for six: any timer left armed fails the client spuriously, which is exactly
+what this used to do."
   (format t "~%--- timeout outlived ---~%")
   (let ((saw-error nil)
         (server nil)
@@ -147,7 +149,7 @@ timer fails the client spuriously - which is exactly what this used to do."
     (setf client
           (cl-pnet-tls-client:make-tls-client
            "127.0.0.1" (cl-pnet-tls-server:tls-server-port server)
-           :alpn '("test-echo") :timeout 1
+           :alpn '("test-echo") :timeout 5
            :on-error (lambda (c e)
                        (declare (ignore c))
                        (setf saw-error e))))
@@ -156,10 +158,12 @@ timer fails the client spuriously - which is exactly what this used to do."
            (wait-until (lambda ()
                          (eq :ready (cl-pnet-tls-client:tls-client-phase client)))
                        20))
-    (sleep 2.5)
-    (check "no error fired past the timeout" (null saw-error))
+    (sleep 6)
+    (check "no error fired past the timeout" (null saw-error)
+           (format nil "error: ~S" saw-error))
     (check "the client is still ready"
-           (eq :ready (cl-pnet-tls-client:tls-client-phase client)))
+           (eq :ready (cl-pnet-tls-client:tls-client-phase client))
+           (format nil "phase: ~S" (cl-pnet-tls-client:tls-client-phase client)))
     (cl-pnet-tls-client:tls-client-close client)
     (cl-pnet-tls-server:close-tls-server server)
     (check "cleanup closed" t)))
@@ -362,4 +366,4 @@ connection, and go on accepting."
 (when (plusp *failures*)
   (format t "  ~D check(s) failed~%" *failures*))
 (force-output)
-(sb-ext:exit :abort t :code (if (zerop *failures*) 0 1))
+(uiop:quit (if (zerop *failures*) 0 1))

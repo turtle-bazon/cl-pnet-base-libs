@@ -130,7 +130,10 @@ Returns the number of octets read; ARR's fill pointer is set to it."
     n)
   #-sbcl
   (let ((n (cl-pnet-sockets:c-recv fd (recv-buffer-ptr buffer) len 0)))
-    (copy-recv-into arr buffer n)
+    ;; On EAGAIN/error C-RECV returns -1 and nothing was read. Setting the
+    ;; fill pointer to -1 would signal and take down the event loop; on SBCL
+    ;; the fill pointer is set only after a positive read, so match that.
+    (when (plusp n) (copy-recv-into arr buffer n))
     n))
 
 (defun %send-from-vector (fd vec offset len buffer)
@@ -160,11 +163,13 @@ bytes free to move under the syscall."
        len
        cl-pnet-sockets:+msg-nosignal+)))
   #-sbcl
-  (progn
+  (let ((ptr (if (recv-buffer-p buffer)
+                 (recv-buffer-ptr buffer)
+                 buffer)))
     (dotimes (i len)
-      (setf (cffi:mem-aref (recv-buffer-ptr buffer) :unsigned-char i)
+      (setf (cffi:mem-aref ptr :unsigned-char i)
             (aref vec (+ offset i))))
-    (cl-pnet-sockets:c-send fd (recv-buffer-ptr buffer) len
+    (cl-pnet-sockets:c-send fd ptr len
                         cl-pnet-sockets:+msg-nosignal+)))
 
 (defun %own-write-tail (data start end)

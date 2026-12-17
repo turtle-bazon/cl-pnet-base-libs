@@ -84,12 +84,12 @@ frame, not a crash and not a silent success."
 thread so a regression that hangs the code under test (walking an ACK
 range of 2^62 packets, say) fails the check instead of wedging the suite;
 a stuck thread cannot keep the suite from exiting."
-  (let ((sem (sb-thread:make-semaphore :count 0)))
-    (sb-thread:make-thread
+  (let ((sem (bordeaux-threads:make-semaphore :count 0)))
+    (bordeaux-threads:make-thread
      (lambda ()
        (handler-case (funcall thunk) (error (c) (declare (ignore c))))
-       (sb-thread:signal-semaphore sem)))
-    (sb-thread:wait-on-semaphore sem :timeout timeout)))
+       (bordeaux-threads:signal-semaphore sem)))
+    (bordeaux-threads:wait-on-semaphore sem :timeout timeout)))
 
 
 (defun close-queued-p (conn)
