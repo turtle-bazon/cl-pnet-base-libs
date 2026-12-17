@@ -1,0 +1,154 @@
+(in-package #:cl-puma/tests)
+
+;;; Puma adapter internals.
+;;;
+;;; CL-PNET-SUITE tests the facade: send, receive, close, callback shapes.
+;;; These tests reach into CL-PNET's puma adapter - its write-queue cell
+;;; layout, its interest bookkeeping and its dispatch error report - so they
+;;; belong to the backend, not to the facade suite.  They run only when the
+;;; puma backend is compiled in, which is also the only time the adapter
+;;; exists.
+
+(def-suite cl-puma
+  :description "Internals of the puma backend adapter")
+
+(in-suite cl-puma)
+
+(test a-puma-write-queue-cell-ends-in-nil
+  "The puma write queue's last cell has NIL as its successor, not (NIL).
+
+Each cell is (ENTRY . NEXT-CELL), and TRY-FLUSH-PUMA-WRITE-QUEUE takes (CDR
+CELL) as the next cell. Built as (LIST ENTRY NIL) the last cell's successor
+was the one-element list (NIL): the flush left that phantom cell as the queue,
+so a piece queued from the write callback was linked onto the old, detached
+chain and never sent. The body pump then waited for its ON-WRITE until the
+peer closed - a large body stalled once the socket buffer filled.
+
+Two appends are enough: the second is reachable from the first, and the
+second's successor is the end of the queue."
+  (let* ((handle (cl-pnet::make-puma-connection-handle :fd -1))
+         (a (make-array 1 :element-type '(unsigned-byte 8)))
+         (b (make-array 1 :element-type '(unsigned-byte 8))))
+    (cl-pnet::%puma-queue-append handle a 0 1 nil nil)
+    (cl-pnet::%puma-queue-append handle b 0 1 nil nil)
+    (let ((queue (cl-pnet::puma-connection-handle-write-queue handle)))
+      (is (eq (first (car queue)) a) "the first cell does not hold the first entry")
+      (is (eq (first (car (cdr queue))) b)
+          "the second cell is not reached through the first cell's CDR")
+      (is (eq (cl-pnet::puma-connection-handle-write-queue-tail handle) (cdr queue))
+          "the tail is not the last cell")
+      (is (null (cdr (cdr queue)))
+          "the last cell's successor is ~S, not NIL - a phantom cell"
+          (cdr (cdr queue))))))
+
+(test puma-error-line-is-elided-in-the-middle
+  "One frame can print a connection with its whole receive buffer. The report
+keeps the head and the tail of that line and elides the middle, so the frame
+name and the argument's shape stay readable without the zeros."
+  (let* ((line (concatenate 'string "head-"
+                            (make-string 1000 :initial-element #\0)
+                            "-tail"))
+         (elided (cl-pnet::%elide-middle line 40)))
+    (is (<= (length elided) 40))
+    (is (search "head-" elided))
+    (is (search "-tail" elided))
+    (is (search "..." elided))
+    (is (not (search (make-string 20 :initial-element #\0) elided)))
+    ;; A line that fits is returned untouched.
+    (is (string= line (cl-pnet::%elide-middle line 10000)))))
+
+(test puma-error-report-keeps-the-head-and-the-tail
+  "A report is capped, and the cap elides the middle rather than the end, so
+both the frame nearest the failure and the frame nearest the loop survive."
+  (let* ((lines (loop for i below 100 collect (format nil "frame-~D" i)))
+         (capped (cl-pnet::%cap-lines lines 25)))
+    (is (= 25 (length capped)))
+    (is (string= "frame-0" (first capped)))
+    (is (string= "frame-99" (car (last capped))))
+    (is (search "76 lines omitted"
+                (find-if (lambda (line) (search "omitted" line)) capped)))
+    ;; Nothing is dropped when the report already fits.
+    (is (equal lines (cl-pnet::%cap-lines lines 1000)))))
+
+(test puma-error-report-is-bounded-and-elided
+  "An arity slip printed the whole connection, receive buffer included. The
+report now has a line budget and a width budget, and elides the middle of
+both so the failing call and the loop frame both survive."
+  (let* ((big (concatenate 'string
+                           "HEAD" (make-string 100000 :initial-element #\x)
+                           "TAIL"))
+         (condition (make-condition 'simple-error
+                                    :format-control "invalid number of arguments: ~A"
+                                    :format-arguments (list big)))
+         (lines (let ((cl-pnet::*puma-error-max-lines* 25)
+                      (cl-pnet::*puma-error-max-line-length* 200))
+                  (cl-pnet::%puma-error-report-lines condition))))
+    (is (<= (length lines) 25))
+    (is (every (lambda (line) (<= (length line) 200)) lines))
+    (is (search "invalid number of arguments:" (first lines)))
+    (is (search "HEAD" (first lines)))
+    (is (search "TAIL" (first lines)))
+    (is (search "..." (first lines)))))
+
+(test puma-error-report-writes-one-event
+  "The report reaches *ERROR-OUTPUT* as the same text the budget produced."
+  (let* ((condition (make-condition 'simple-error
+                                    :format-control "invalid number of arguments: ~A"
+                                    :format-arguments (list 1)))
+         (expected (cl-pnet::%puma-error-report-lines condition))
+         (output (with-output-to-string (s)
+                   (let ((*error-output* s))
+                     (cl-pnet::%report-puma-dispatch-error condition)))))
+    (is (search "cl-pnet puma socket error: invalid number of arguments: 1"
+                output))
+    (is (= (length expected)
+           (count #\Newline output)))))
+
+(test puma-empty-write-queue-drops-writable-interest
+  "A writable registration with nothing queued turns itself off.
+
+Every streaming reply used to leave EPOLLOUT armed after the queue drained,
+so the loop thread never slept: each wait returned at once with nothing to
+send.  The empty-queue path in TRY-FLUSH-PUMA-WRITE-QUEUE must restore the
+read-only interest."
+  (let* ((observed nil)
+         (listener (cl-pnet:make-tcp-listener "127.0.0.1" 0))
+         (client (cl-pnet:make-tcp-connection
+                  "127.0.0.1" (cl-pnet:listener-bound-port listener)
+                  :on-connect
+                  (lambda (connection)
+                    (let* ((handle (cl-pnet::connection-handle connection))
+                           (fd (cl-pnet::puma-connection-handle-fd handle))
+                           (puma (cl-pnet::ensure-puma)))
+                      (labels ((writable-p ()
+                                 (let ((count (cl-puma:puma-poll puma 0))
+                                       (seen nil))
+                                   (dotimes (index count seen)
+                                     (when (and
+                                            (= fd (cl-puma:puma-event-token
+                                                   puma index))
+                                            (logtest
+                                             cl-puma:+puma-writable+
+                                             (cl-puma:puma-event-revents
+                                              puma index)))
+                                       (setf seen t))))))
+                        ;; Arm writing the way a queued send does, then make
+                        ;; sure the kernel really reports it.
+                        (cl-puma:puma-modify-socket
+                         puma fd fd (cl-pnet::puma-interest t t))
+                        (let ((before (writable-p)))
+                          (cl-pnet::try-flush-puma-write-queue fd)
+                          (setf observed (list :before before
+                                               :after (writable-p))))))
+                    (cl-pnet:event-loop-stop)))))
+    (unwind-protect
+         (progn
+           (cl-pnet:event-loop-run)
+           (is (eq t (getf observed :before))
+               "the writable registration was not visible to epoll")
+           (is (null (getf observed :after))
+               "an empty write queue stayed registered for writing"))
+      (cl-pnet:close-connection client)
+      (cl-pnet:close-listener listener)
+      (cl-pnet:drain-close-callbacks))))
+

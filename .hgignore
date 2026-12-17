@@ -1,0 +1,6 @@
+syntax: glob
+build/
+*.fasl
+system-index.txt
+
+*.swp
