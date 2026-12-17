@@ -30,7 +30,8 @@ jobs:
           sudo apt-get install -y libev4 libev-dev libuv1 libuv1-dev openssl bzip2
           curl -fsSL https://downloads.sourceforge.net/project/sbcl/sbcl/2.6.7/sbcl-2.6.7-x86-64-linux-binary.tar.bz2 -o "$RUNNER_TEMP/sbcl.tar.bz2"
           tar -xjf "$RUNNER_TEMP/sbcl.tar.bz2" -C "$RUNNER_TEMP"
-          sudo "$RUNNER_TEMP/sbcl-2.6.7-x86-64-linux/install.sh"
+          cd "$RUNNER_TEMP/sbcl-2.6.7-x86-64-linux"
+          sudo ./install.sh
           sbcl --version
 
       - name: Install Quicklisp and bazon-public dist
@@ -68,7 +69,8 @@ jobs:
           sudo apt-get install -y libev4 libev-dev libuv1 libuv1-dev openssl bzip2
           curl -fsSL https://downloads.sourceforge.net/project/sbcl/sbcl/2.6.7/sbcl-2.6.7-x86-64-linux-binary.tar.bz2 -o "$RUNNER_TEMP/sbcl.tar.bz2"
           tar -xjf "$RUNNER_TEMP/sbcl.tar.bz2" -C "$RUNNER_TEMP"
-          sudo "$RUNNER_TEMP/sbcl-2.6.7-x86-64-linux/install.sh"
+          cd "$RUNNER_TEMP/sbcl-2.6.7-x86-64-linux"
+          sudo ./install.sh
           sbcl --version
 
       - name: Install Quicklisp and bazon-public dist
