@@ -17,6 +17,7 @@
 ;;;
 ;;; Run: sbcl --non-interactive --load tests/check-no-leaks.lisp -- 18443 18501
 
+(require :asdf)
 (push (merge-pathnames "cl-pnet-sockets/"
                        (uiop:ensure-directory-pathname (or (uiop:getenv "CL_PNET_ROOT")
                                      (and *load-truename*
@@ -24,7 +25,6 @@
                                                      "../../" (make-pathname :name nil :type nil
                                                                           :defaults *load-truename*)))))))
       asdf:*central-registry*)
-(require :asdf)
 (asdf:load-system :cl-pnet-sockets)
 
 (in-package #:cl-user)

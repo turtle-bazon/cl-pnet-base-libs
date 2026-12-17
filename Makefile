@@ -112,4 +112,5 @@ check-no-leaks: clean-cache
 	  exit 1; \
 	fi; \
 	echo "PASS: no leftover sbcl process"; \
-	$(LISP) $(LISP_BUILD_FLAGS) --non-interactive --load cl-pnet/tests/check-no-leaks.lisp -- $(SUITE_PORTS)
+	$(LISP) $(LISP_BUILD_FLAGS) --non-interactive --load $(QUICKLISP_SETUP) \
+	  --load cl-pnet/tests/check-no-leaks.lisp -- $(SUITE_PORTS)
