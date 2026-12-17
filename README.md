@@ -1,7 +1,7 @@
 # cl-pnet-base-libs
 
 Base networking libraries: event-loop backends, socket FFI, core network
-abstraction, TLS, and QUIC/HTTP3.
+abstraction, TLS, and QUIC.
 
 ## Systems
 
@@ -13,7 +13,7 @@ abstraction, TLS, and QUIC/HTTP3.
 | `cl-puma` | Pure Lisp epoll/kqueue/IOCP multiplexing | `cffi`, conditional `cl-pnet-sockets` |
 | `cl-pnet` | Network abstraction layer | one of the backends, `cl-pnet-sockets`, `trivial-gray-streams`, `cffi`, `static-vectors`, `bordeaux-threads`, `cl-cht` |
 | `cl-pnet-tls` | Event-driven TLS client and server | `cl-pnet`, `cl-ssl` |
-| `cl-pnet-quic` | Pure Lisp QUIC and HTTP/3 | `cl-pnet`, `cl-ssl`, `cl-cht`, `ironclad-unsafe`, `bordeaux-threads`, `flexi-streams` |
+| `cl-pnet-quic` | Pure Lisp QUIC | `cl-pnet`, `cl-ssl`, `cl-cht`, `ironclad-unsafe`, `bordeaux-threads`, `flexi-streams` |
 
 External dependencies are standard Quicklisp/local-dist systems. Native
 requirements: `libev` and `libuv` shared libraries for the FFI backends.
