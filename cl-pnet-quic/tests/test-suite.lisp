@@ -237,4 +237,4 @@ run does."
   (force-output)
   (= *fail* 0))
 
-(run-tests)
+(sb-ext:exit :abort t :code (if (run-tests) 0 1))

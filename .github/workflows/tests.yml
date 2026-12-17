@@ -1,0 +1,76 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core-and-tls:
+    name: Core + TLS (${{ matrix.backend }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [puma, libev, libuv]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y sbcl libev4 libev-dev libuv1 libuv1-dev openssl
+
+      - name: Install Quicklisp and bazon-public dist
+        run: |
+          curl -fsSL https://beta.quicklisp.org/quicklisp.lisp -o "$RUNNER_TEMP/quicklisp.lisp"
+          sbcl --non-interactive --load "$RUNNER_TEMP/quicklisp.lisp" \
+            --eval '(quicklisp-quickstart:install)'
+          sbcl --non-interactive --load "$HOME/quicklisp/setup.lisp" \
+            --eval '(ql-dist:install-dist "http://packages.bazon.ru/ql/bazon-public.txt" :prompt nil)'
+
+      - name: Run tests
+        env:
+          PNET_BACKEND: ${{ matrix.backend }}
+          SSL_BACKEND: lisp
+        run: make test-pnet-${{ matrix.backend }} test-pnet-tls check-no-leaks
+
+  quic:
+    name: QUIC and HTTP/3
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PNET_BACKEND: puma
+      SSL_BACKEND: lisp
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y sbcl libev4 libev-dev libuv1 libuv1-dev openssl
+
+      - name: Install Quicklisp and bazon-public dist
+        run: |
+          curl -fsSL https://beta.quicklisp.org/quicklisp.lisp -o "$RUNNER_TEMP/quicklisp.lisp"
+          sbcl --non-interactive --load "$RUNNER_TEMP/quicklisp.lisp" \
+            --eval '(quicklisp-quickstart:install)'
+          sbcl --non-interactive --load "$HOME/quicklisp/setup.lisp" \
+            --eval '(ql-dist:install-dist "http://packages.bazon.ru/ql/bazon-public.txt" :prompt nil)'
+
+      - name: Run QUIC and HTTP/3 tests
+        run: |
+          make test-quic-core test-quic-extra test-datagram test-h3-datagram \
+            test-capsule test-h3-capsule test-h3-integration \
+            test-fuzz test-fuzz-parsers
+
+      - name: Check for leaked processes and ports
+        run: make check-no-leaks
