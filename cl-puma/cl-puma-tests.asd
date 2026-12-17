@@ -7,5 +7,7 @@
   ;; named here because the tests reach into the adapter it compiles.
   :depends-on ("cl-puma" "cl-pnet" "fiveam" "cffi")
   :serial t
-  :components ((:file "packages")
-               (:file "cl-puma-test")))
+  :components ((:module "tests"
+                :serial t
+                :components ((:file "packages")
+                             (:file "cl-puma-test")))))

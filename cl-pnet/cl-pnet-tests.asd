@@ -8,5 +8,7 @@
                "bordeaux-threads"
                "cffi")
   :serial t
-  :components ((:file "packages")
-               (:file "cl-pnet-test")))
+  :components ((:module "tests"
+                :serial t
+                :components ((:file "packages")
+                             (:file "cl-pnet-test")))))
