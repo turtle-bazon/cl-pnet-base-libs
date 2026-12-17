@@ -11,12 +11,26 @@ abstraction, TLS, and QUIC.
 | `cl-plibuv` | CFFI wrapper for libuv |
 | `cl-pnet-sockets` | POSIX socket FFI bindings |
 | `cl-puma` | Pure Lisp epoll/kqueue/IOCP multiplexing |
-| `cl-pnet` | Network abstraction layer |
+| `cl-pnet` | Event-driven TCP and UDP network abstraction layer |
 | `cl-pnet-tls` | Event-driven TLS client and server |
 | `cl-pnet-quic` | Pure Lisp QUIC |
 
 Native requirements: `libev` and `libuv` shared libraries for the FFI
 backends.
+
+## Transports
+
+`cl-pnet` supports both TCP and UDP:
+
+- TCP listeners (`make-tcp-listener`) and client connections
+  (`make-tcp-connection`)
+- UDP bound sockets (`make-udp-socket`) and clients (`make-udp-client`),
+  with `recv-data` and `send-to` for datagrams
+- Unix-domain connects, timers, signals, async file I/O, and file-descriptor
+  watches
+
+All transports run on the same event loop across the libev, libuv, and puma
+backends. The `pnet-examples` system includes TCP and UDP echo-server examples.
 
 ## Backend selection
 

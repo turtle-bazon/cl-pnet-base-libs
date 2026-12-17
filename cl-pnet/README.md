@@ -1,6 +1,9 @@
 # cl-pnet
 
-Network abstraction layer over libev, libuv and puma.
+Event-driven TCP and UDP network abstraction layer over libev, libuv and puma.
+Provides TCP listeners and client connections, UDP sockets and clients,
+Unix-domain connects, timers, signals, async file I/O, and file-descriptor
+watches.
 
 ## Backend selection
 
