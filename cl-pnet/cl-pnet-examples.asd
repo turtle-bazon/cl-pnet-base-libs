@@ -9,4 +9,5 @@
                 :serial t
                 :components ((:file "package")
                              (:file "echo-server")
+                             (:file "echo-client")
                              (:file "tunnel")))))

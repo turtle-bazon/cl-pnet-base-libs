@@ -61,6 +61,63 @@ and the TLS backend with `SSL_BACKEND=lisp|ffi`, for example:
 PNET_BACKEND=libev make test-pnet-libev
 ```
 
+## Example
+
+A minimal TCP echo server:
+
+```lisp
+(defun echo-server (&key (port 7000))
+  (let ((listener
+          (cl-pnet:make-tcp-listener
+           "127.0.0.1" port
+           :on-accept
+           (lambda (conn)
+             (cl-pnet:on-data conn
+                              (lambda (data)
+                                (cl-pnet:send-data conn data))))
+           :on-error
+           (lambda (err)
+             (format *error-output* "listen error: ~A~%" err)))))
+    (when listener
+      (format t "listening on port ~D~%"
+              (cl-pnet:listener-bound-port listener))
+      (cl-pnet:event-loop-run))))
+```
+
+A client that connects, sends a message, and returns the echo:
+
+```lisp
+(defun echo-client (message &key (host "127.0.0.1") (port 7000))
+  (let ((conn nil)
+        (reply nil))
+    (setf conn
+          (cl-pnet:make-tcp-connection
+           host port
+           :on-connect
+           (lambda (c)
+             (cl-pnet:send-data c message))
+           :read-cb
+           (lambda (data)
+             (when data
+               (setf reply (copy-seq data))
+               (cl-pnet:close-connection conn)
+               (cl-pnet:event-loop-stop)))
+           :on-error
+           (lambda (err)
+             (format *error-output* "connect error: ~A~%" err)
+             (cl-pnet:event-loop-stop))))
+    (when conn
+      (cl-pnet:event-loop-run)
+      (cl-pnet:drain-close-callbacks)
+      (when reply
+        (map 'string #'code-char reply)))))
+```
+
+Start the server in one SBCL process, then run
+`(echo-client "hello")` in another. The same examples live in
+`cl-pnet/examples/echo-server.lisp` and `cl-pnet/examples/echo-client.lisp`
+as `pnet-examples:run-echo-server` and `pnet-examples:run-echo-client`.
+
 ## Loading standalone
 
 Point ASDF at this repository tree via its source registry, e.g.
