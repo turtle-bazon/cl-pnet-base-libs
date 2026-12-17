@@ -92,11 +92,9 @@ Returns (values connection socket)."
     ;; The token rides in the Initial, in the same field a Retry token uses.
     (when address-token
       (setf (quic-connection-retry-token conn) address-token))
-    ;; The HTTP/3 state has to exist before any 1-RTT data can arrive: a peer
-    ;; may send its control stream, SETTINGS and QPACK encoder stream in the
-    ;; first 1-RTT packet, and stream routing has nowhere to put them until
-    ;; then. Creating it on the first request lost all of it.
-    (h3-client-ensure-conn conn)
+    ;; The negotiated protocol's client-init hook is called once ALPN is
+    ;; learned from EncryptedExtensions, before 1-RTT application data can
+    ;; arrive.
     ;; The name we ask for, which is what the certificate has to be valid
     ;; for. It defaults to the address we dialled, so a hostname-based SNI
     ;; is only needed when the two differ (RFC 9000 section 8.1.2).
@@ -961,7 +959,11 @@ and the 2-byte extensions length."
             (let ((protos (cl-ssl.handshake::decode-alpn-extension
                            alpn-bytes 0 (length alpn-bytes))))
               (when protos
-                (setf (quic-connection-negotiated-alpn conn) (first protos))))))
+                (let ((alpn (first protos)))
+                  (setf (quic-connection-negotiated-alpn conn) alpn)
+                  (let ((hook (quic-stream-protocol-client-init alpn)))
+                    (when hook
+                      (funcall hook conn))))))))
         ))))
 
 (defun quic-client-process-certificate (conn msg-bytes hs-state)

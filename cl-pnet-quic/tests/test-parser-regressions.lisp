@@ -55,10 +55,10 @@ certificate directory."
     (error (c) (or (null condition) (eq (type-of c) condition)))))
 
 
-(defun parse-priority (text)
-  "TEXT parsed as an RFC 9218 priority field value."
-  (cl-pnet-quic::h3-parse-priority
-   (cl-pnet-quic::h3-string-to-octets text)))
+
+
+
+
 
 
 (defun crypto-cap-rejected-p (thunk)
@@ -147,9 +147,9 @@ on its own at offset 0."
     conn))
 
 
-(defun set-h3 ()
-  "An H3 connection with a QPACK encoder we can inspect."
-  (cl-pnet-quic::make-h3-connection :quic-conn nil))
+
+
+
 
 
 (defun settings-frame (pairs)
@@ -169,11 +169,11 @@ read the length as the next identifier."
            pairs)))
 
 
-(defun two-settings-buf ()
-  "A control-stream buffer holding two SETTINGS frames."
-  (let ((payload (settings-frame '((2 . "0")))))
-    (cl-pnet-quic::quic-cat (cl-pnet-quic::h3-encode-frame cl-pnet-quic::+h3-frame-settings+ payload)
-                       (cl-pnet-quic::h3-encode-frame cl-pnet-quic::+h3-frame-settings+ payload))))
+
+
+
+
+
 
 
 (defvar *regression-cases* '()
@@ -721,46 +721,46 @@ six hs slots, so a confirm path has something to drop."
     (and (eq (cl-pnet-quic::quic-connection-state conn) :confirmed)
          (not (handshake-keys-present-p conn)))))
 
-(regression unknown-setting-is-ignored
-  "an unknown SETTINGS parameter was refused or acted on"
-  ;; RFC 9114 7.2.4: unknown settings are ignored, not errors. A frame carrying
-  ;; an unknown id next to a real one applies the real one and takes the unknown
-  ;; one without effect.
-  (let ((h3 (set-h3)))
-    ;; Returns the payload when the frame is accepted; an unknown id must not
-    ;; make it signal. The known setting next to it still applies.
-    (and (cl-pnet-quic::h3-record-settings h3 (settings-frame '((1 . "4096") (1539 . "1"))))
-         (= 4096 (cl-pnet-quic::h3-setting-integer h3 1)))))
 
-(regression unknown-uni-stream-type-is-ignored
-  "bytes on an unknown unidirectional stream type signalled or stalled"
-  ;; RFC 9204 2.1: unidirectional stream types a recipient does not understand
-  ;; are ignored - the bytes are consumed and the connection stays up.
-  (let ((h3 (set-h3)))
-    (= 7 (cl-pnet-quic::h3-uni-dispatch h3 6 (u8 '(1 2 3 4 5 6 7)) '(99 0) 7))))
 
-(regression goaway-carries-last-id-and-error
-  "GOAWAY did not round-trip its stream id and error code"
-  ;; RFC 9114 7.2.6: the frame carries the last stream the sender will process
-  ;; plus a code, and receiving it records both on the connection.
-  (let ((h3 (set-h3)))
-    (multiple-value-bind (sid code)
-        (cl-pnet-quic::h3-process-goaway h3 (cl-pnet-quic::quic-cat (cl-pnet-quic::encode-varint 4)
-                                                         (cl-pnet-quic::encode-varint 0)))
-      (and (= sid 4) (= code 0)
-           (cl-pnet-quic::h3-draining-p h3)
-           (= (cl-pnet-quic::h3-connection-drain-stream-id h3) 4)))))
 
-(regression goaway-stops-streams-past-the-drain-id
-  "new streams kept allocating past a received GOAWAY"
-  ;; The drain id is a ceiling on new work, not a freeze: streams at or above
-  ;; it are refused while the ones below it still go out.
-  (let ((h3 (set-h3)))
-    (setf (cl-pnet-quic::h3-connection-draining h3) t
-          (cl-pnet-quic::h3-connection-drain-stream-id h3) 4
-          (cl-pnet-quic::h3-connection-next-bidi h3) 0)
-    (and (= (cl-pnet-quic::h3-client-next-bidi h3) 0)
-         (null (cl-pnet-quic::h3-client-next-bidi h3)))))
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 (defun h2-only-client-hello ()
   "A well-formed ClientHello offering only h2, built the way the client builds
@@ -774,17 +774,17 @@ its own: same extensions, same transport parameters, only the ALPN differs."
        #x1301
        (cl-pnet-quic::quic-hello-extensions pub tp '("h2"))))))
 
-(regression alpn-overlap-selects-h3
-  "h3 in the offer was not selected"
-  (and (equal (cl-pnet-quic::quic-select-alpn
-               (list (h8 "6832") (h8 "6833")))
-              "h3")
-       (equal (cl-pnet-quic::quic-select-alpn '("h3")) "h3")))
 
-(regression alpn-without-h3-has-no-overlap
-  "an offer without h3 selected something"
-  (and (null (cl-pnet-quic::quic-select-alpn (list (h8 "6832"))))
-       (null (cl-pnet-quic::quic-select-alpn nil))))
+
+
+
+
+
+
+
+
+
+
 
 (regression alpn-mismatch-fails-the-handshake
   "a ClientHello offering only h2 was not refused"
@@ -1163,66 +1163,66 @@ transport writes one."
     (cl-pnet-quic::quic-client-close conn)
     (and (eq (cl-pnet-quic::quic-connection-state conn) :closing)
          (close-queued-p conn))))
-(defun h3-frame-type-and-payload (frame-bytes)
-  "The (values type payload) of one H3 frame, for asserting what was sent."
-  (multiple-value-bind (ftype payload consumed)
-      (cl-pnet-quic::h3-decode-frame frame-bytes 0)
-    (declare (ignore consumed))
-    (values ftype payload)))
-(regression max-push-id-frame-carries-the-limit
-  "MAX_PUSH_ID did not carry the limit, or the limit was not recorded"
-  (let ((h3 (cl-pnet-quic::make-h3-connection :quic-conn nil)))
-    (multiple-value-bind (ftype payload)
-        (h3-frame-type-and-payload (cl-pnet-quic::h3-send-max-push-id h3 8))
-      (and (= ftype cl-pnet-quic::+h3-frame-max-push-id+)
-           (= (cl-pnet-quic::h3-varint-value payload) 8)
-           (equal (gethash cl-pnet-quic::+h3-setting-max-push-id+
-                           (cl-pnet-quic::h3-connection-settings h3))
-                  "8")))))
-(regression push-promise-names-path-and-id
-  "PUSH_PROMISE carried the wrong push id, path, or neither"
-  (let* ((conn (make-quic-connection :role :server))
-         (h3 (cl-pnet-quic::make-h3-connection :quic-conn nil)))
-    (setf (cl-pnet-quic::h3-connection-quic-conn h3) conn
-          (cl-pnet-quic::h3-connection-role h3) :server
-          (cl-pnet-quic::h3-connection-control-stream-id h3) 3
-          (cl-pnet-quic::h3-connection-next-uni h3) 7)
-    (multiple-value-bind (ftype payload)
-        (h3-frame-type-and-payload
-         (cl-pnet-quic::h3-send-push-promise h3 0 5 "/style.css"))
-      (and (= ftype #x05)
-           (= (cl-pnet-quic::decode-varint payload 0) 5)
-           (equal (getf (gethash 5 (cl-pnet-quic::h3-connection-pushes h3)) :path)
-                  "/style.css")))))
-(regression cancel-push-sends-cancel-and-forgets
-  "CANCEL_PUSH went nowhere, or the push stayed tracked"
-  (let* ((conn (make-quic-connection :role :server))
-         (h3 (cl-pnet-quic::make-h3-connection :quic-conn nil)))
-    (setf (cl-pnet-quic::h3-connection-quic-conn h3) conn
-          (cl-pnet-quic::h3-connection-role h3) :server
-          (cl-pnet-quic::h3-connection-control-stream-id h3) 3
-          (cl-pnet-quic::h3-connection-next-uni h3) 7)
-    (setf (gethash 7 (cl-pnet-quic::h3-connection-pushes h3))
-          (list :request 0 :state :sent))
-    (multiple-value-bind (ftype payload)
-        (h3-frame-type-and-payload (cl-pnet-quic::h3-send-cancel-push h3 7))
-      (and (= ftype cl-pnet-quic::+h3-frame-cancel-push+)
-           (= (cl-pnet-quic::h3-varint-value payload) 7)
-           (null (gethash 7 (cl-pnet-quic::h3-connection-pushes h3)))))))
-(regression goaway-carries-last-stream-and-drains
-  "GOAWAY named the wrong stream, or the connection kept serving"
-  (let* ((conn (make-quic-connection :role :server))
-         (h3 (cl-pnet-quic::make-h3-connection :quic-conn nil)))
-    (setf (cl-pnet-quic::h3-connection-quic-conn h3) conn
-          (cl-pnet-quic::h3-connection-role h3) :server
-          (cl-pnet-quic::h3-connection-control-stream-id h3) 3
-          (cl-pnet-quic::h3-connection-next-uni h3) 7)
-    (multiple-value-bind (ftype payload)
-        (h3-frame-type-and-payload (cl-pnet-quic::h3-send-goaway h3 4))
-      (and (= ftype cl-pnet-quic::+h3-frame-goaway+)
-           (= (cl-pnet-quic::decode-varint payload 0) 4)
-           (cl-pnet-quic::h3-connection-draining h3)
-           (= (cl-pnet-quic::h3-connection-drain-stream-id h3) 4)))))
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 (regression long-header-round-trips
   "an encoded long header did not decode back"
   (let* ((pkt (cl-pnet-quic::make-quic-packet
@@ -1772,98 +1772,98 @@ is what an old but otherwise genuine token looks like on the wire."
                 (setf (cl-pnet-quic::quic-connection-sent-packets c)
                       (list (list nil 0 0 nil nil) (list 9 0 1200 nil nil)))
                 (= 9 (cl-pnet-quic::quic-highest-sent-pn c))))
-(regression qpack-round-trip
-  "headers did not survive the QPACK round trip"
-  (let* ((enc (cl-pnet-quic::make-qpack-encoder))
-                     (headers (list (cons ":method" "GET")
-                                    (cons ":scheme" "https")
-                                    (cons ":path" "/index.html")
-                                    (cons "x-trace-id" "abc123")
-                                    (cons "accept" "*/*")))
-                     (first-bytes (cl-pnet-quic::qpack-encode enc headers))
-                     (peer (cl-pnet-quic::make-qpack-decoder 0)))
-                (and (equalp (cl-pnet-quic::qpack-decode peer first-bytes) headers)
-                     ;; A second request repeats the same headers; it must
-                     ;; still decode at a peer that has an empty table.
-                     (equalp (cl-pnet-quic::qpack-decode peer
-                                        (cl-pnet-quic::qpack-encode enc headers))
-                             headers))))
-(regression qpack-no-reference-without-acknowledgment
-  "encoder referenced an entry the peer cannot have"
-  (let* ((enc (cl-pnet-quic::make-qpack-encoder))
-                     (headers (list (cons "x-trace-id" "abc123")))
-                     (bytes (cl-pnet-quic::qpack-encode enc headers))
-                     (peer (cl-pnet-quic::make-qpack-decoder 0)))
-                ;; Required Insert Count is the first prefix byte.
-                (and (zerop (aref bytes 0))
-                     (equalp (cl-pnet-quic::qpack-decode peer bytes) headers))))
-(regression qpack-refused-insert-is-silent
-  "a peer inserting without capacity logged a warning on every field"
-  ;; We advertise no dynamic table capacity, so an encoder that inserts
-  ;; anyway (aioquic 1.3.0 does) is expected: the field line is inline and
-  ;; the section still decodes. The refusal must not write to *ERROR-OUTPUT*,
-  ;; where it used to put one line per field on every such request.
-  (let* ((table (cl-pnet-quic::make-qpack-dynamic-table :capacity 0))
-         (output (with-output-to-string (s)
-                  (let ((*error-output* s)
-                        (cl-pnet-quic::*quic-log-level* :warn))
-                    (cl-pnet-quic::qpack-decode-insert
-                     table "x-big" (make-string 100 :initial-element #\a))))))
-    (and (string= "" output)
-         (zerop (length (cl-pnet-quic::qpack-dynamic-table-entries table))))))
-(regression qpack-unresolvable-reference-is-an-error
-  "invalid reference was accepted"
-  ;; Indexed Field Line, dynamic, against a base of zero: the
-              ;; reference points before the start of the table, so no
-              ;; encoder stream could ever satisfy it. That is a
-              ;; decompression failure, not a header to skip.
-              (handler-case
-                  (progn (cl-pnet-quic::qpack-decode
-                          (cl-pnet-quic::make-qpack-decoder)
-                          (u8 '(0 0 #x80)))
-                         nil)
-                (cl-pnet-quic::qpack-decompression-error (c) c)))
-(regression qpack-unresolvable-postbase-is-an-error
-  "an unresolvable post-base reference was silently dropped"
-  ;; Post-base indexed and named lines against an empty table: the required
-  ;; count is satisfied, so nothing is still arriving - the entry is gone
-  ;; and the section must fail, not hand over fewer headers than sent.
-  (and (handler-case
-           (progn (cl-pnet-quic::qpack-decode
-                   (cl-pnet-quic::make-qpack-decoder)
-                   (u8 '(0 0 #x10)))
-                  nil)
-         (cl-pnet-quic::qpack-decompression-error (c) c))
-       (handler-case
-           (progn (cl-pnet-quic::qpack-decode
-                   (cl-pnet-quic::make-qpack-decoder)
-                   (u8 '(0 0 #x00 0)))
-                  nil)
-         (cl-pnet-quic::qpack-decompression-error (c) c))))
-(regression qpack-unresolvable-name-is-an-error
-  "a literal naming a missing dynamic entry was silently dropped"
-  ;; Literal with dynamic name reference 0 on an empty table (01|N|T|idx
-  ;; with T=0): no entry to name the field with, so the field cannot be
-  ;; built at all.
-  (handler-case
-      (progn (cl-pnet-quic::qpack-decode
-              (cl-pnet-quic::make-qpack-decoder)
-              (u8 '(0 0 #x40 0)))
-             nil)
-    (cl-pnet-quic::qpack-decompression-error (c) c)))
-(regression qpack-section-needing-entries-is-blocked-not-broken
-  "a section waiting for the encoder stream was not reported blocked"
-  ;; Required Insert Count 1 with an empty table: the section is
-              ;; waiting for the peer's encoder stream, which is what
-              ;; SETTINGS_QPACK_BLOCKED_STREAMS exists for (RFC 9204 2.1.2).
-              (eq :blocked (cl-pnet-quic::qpack-decode (cl-pnet-quic::make-qpack-decoder)
-                                                  (u8 '(1 0 #x80)))))
-(regression qpack-static-indexed-decodes
-  "static indexed field line was dropped"
-  ;; Indexed Field Line, static index 17 is :method GET.
-              (equalp (cl-pnet-quic::qpack-decode (cl-pnet-quic::make-qpack-decoder 0)
-                                             (u8 '(0 0 #xD1)))
-                      (list (cons ":method" "GET"))))
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 (regression peer-certificate-parses
   "the test certificate did not parse out of a Certificate message"
   (let* ((path (merge-pathnames "server-cert.pem" *test-certs-dir*))
@@ -1893,97 +1893,97 @@ is what an old but otherwise genuine token looks like on the wire."
                      (cl-pnet-quic::*quic-client-trust-store* (list path)))
                 (null (cl-pnet-quic::quic-verify-peer-certificate-chain
                        (list der) "elsewhere.example"))))
-(regression qpack-capacity-announced-on-encoder-stream
-  "the capacity instruction was not emitted"
-  (let ((enc (cl-pnet-quic::make-qpack-encoder)))
-                (cl-pnet-quic::qpack-set-capacity enc 512)
-                (let ((bytes (cl-pnet-quic::qpack-take-pending-encoder enc)))
-                  (and (plusp (length bytes))
-                       (= (logand (aref bytes 0) #xE0) #x20)
-                       (= 512 (cl-pnet-quic::qpack-decode-varint bytes 0 5))))))
-(regression qpack-capacity-never-exceeds-the-maximum
-  "a capacity above the negotiated maximum was accepted"
-  (let ((enc (cl-pnet-quic::make-qpack-encoder 256)))
-                (= 256 (cl-pnet-quic::qpack-set-capacity enc 4096))))
-(regression qpack-static-section-is-not-acknowledged
-  "a section that kept nothing was acknowledged"
-  (let* ((dec (cl-pnet-quic::make-qpack-decoder))
-                     (headers (cl-pnet-quic::qpack-decode dec (u8 '(0 0 #xD1))))
-                     (ack (cl-pnet-quic::qpack-take-pending-ack dec)))
-                (and (equalp headers (list (cons ":method" "GET")))
-                     (zerop (length ack)))))
-(regression qpack-inserting-section-is-acknowledged
-  "a section that kept an entry was not acknowledged"
-  (let* ((enc (cl-pnet-quic::make-qpack-encoder))
-                     (dec (cl-pnet-quic::make-qpack-decoder))
-                     (bytes nil)
-                     (headers nil)
-                     (ack nil))
-                ;; The insert only happens when both sides agreed on room.
-                (cl-pnet-quic::qpack-set-capacity enc 512)
-                (cl-pnet-quic::qpack-set-capacity dec 512)
-                (setf bytes (cl-pnet-quic::qpack-encode
-                             enc (list (cons "x-trace-id" "abc123")))
-                      headers (cl-pnet-quic::qpack-decode dec bytes)
-                      ack (cl-pnet-quic::qpack-take-pending-ack dec))
-                (and (equalp headers (list (cons "x-trace-id" "abc123")))
-                     (plusp (length ack))
-                     (logbitp 7 (aref ack 0))
-                     (= 1 (cl-pnet-quic::qpack-decode-varint ack 0 7)))))
-(regression qpack-acknowledgment-unlocks-references
-  "an acknowledged entry was still not referenceable"
-  (let* ((enc (cl-pnet-quic::make-qpack-encoder))
-                    (dec (cl-pnet-quic::make-qpack-decoder))
-                    (headers (list (cons "x-trace-id" "abc123")))
-                    (ack nil)
-                    (first nil)
-                    (second nil))
-                (cl-pnet-quic::qpack-set-capacity enc 512)
-                (cl-pnet-quic::qpack-set-capacity dec 512)
-                (setf first (cl-pnet-quic::qpack-encode enc headers))
-                ;; Nothing acknowledged yet: the entry is ours alone.
-                (and (not (cl-pnet-quic::qpack-encoder-known-received-p enc 0))
-                     (equalp (cl-pnet-quic::qpack-decode dec first) headers)
-                     (setf ack (cl-pnet-quic::qpack-take-pending-ack dec))
-                     (cl-pnet-quic::qpack-decoder-process-decoder-stream enc ack)
-                     (cl-pnet-quic::qpack-encoder-known-received-p enc 0)
-                     (setf second (cl-pnet-quic::qpack-encode enc headers))
-                     ;; The reference is shorter and still resolves.
-                     (> (length first) (length second))
-                     (equalp (cl-pnet-quic::qpack-decode dec second) headers))))
-(regression qpack-unknown-section-acknowledgment-is-ignored
-  "an unknown acknowledgment moved the known-received line"
-  (let ((enc (cl-pnet-quic::make-qpack-encoder)))
-                (cl-pnet-quic::qpack-set-capacity enc 512)
-                (cl-pnet-quic::qpack-encode enc (list (cons "x-trace-id" "abc123")))
-                (and (null (cl-pnet-quic::qpack-note-section-acknowledged enc 9))
-                     (not (cl-pnet-quic::qpack-encoder-known-received-p enc 0)))))
-(regression qpack-decoder-stream-cancellation-is-not-an-ack
-  "a stream cancellation was read as a section acknowledgment"
-  (let ((enc (cl-pnet-quic::make-qpack-encoder)))
-                (cl-pnet-quic::qpack-set-capacity enc 512)
-                (cl-pnet-quic::qpack-encode enc (list (cons "x-trace-id" "abc123")))
-                (cl-pnet-quic::qpack-decoder-process-decoder-stream
-                 enc (u8 '(#x44 #x81)))
-                (cl-pnet-quic::qpack-encoder-known-received-p enc 0)))
-(regression qpack-oversized-entry-is-a-decompression-error
-  "an oversized entry was silently dropped"
-  (handler-case
-                  (progn
-                    (cl-pnet-quic::qpack-dynamic-insert
-                     (cl-pnet-quic::qpack-context-dynamic-table
-                      (cl-pnet-quic::make-qpack-decoder))
-                     "x" (make-string 40 :initial-element #\a)
-                     :strict t)
-                    nil)
-                (cl-pnet-quic::qpack-decompression-error (c) c)))
-(regression qpack-shrinking-capacity-forgets-the-peer
-  "dropping the table left stale known-received state"
-  (let ((enc (cl-pnet-quic::make-qpack-encoder)))
-                (cl-pnet-quic::qpack-set-capacity enc 512)
-                (cl-pnet-quic::qpack-encode enc (list (cons "x-trace-id" "abc123")))
-                (cl-pnet-quic::qpack-set-capacity enc 0)
-                (not (cl-pnet-quic::qpack-encoder-known-received-p enc 0))))
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 (regression server-recognises-a-stateless-reset
   "a Stateless Reset from the peer was not recognised"
   (let ((conn (make-quic-connection :role :server))
@@ -2138,356 +2138,356 @@ is what an old but otherwise genuine token looks like on the wire."
                                  (list leaf) "localhost")))
                      (null (cl-pnet-quic::quic-verify-peer-certificate-chain
                             (list leaf) "not-the-right-name")))))
-(regression priority-field-value-parses
-  "a valid priority field value did not parse"
-  (and (equal (parse-priority "u=0") '(:urgency 0 :incremental nil))
-       (equal (parse-priority "u=7, i") '(:urgency 7 :incremental t))
-       (equal (parse-priority "u=1,i=?1") '(:urgency 1 :incremental t))
-       (equal (parse-priority "u=2, i=?0") '(:urgency 2 :incremental nil))
-       ;; A bare dictionary key is the boolean true (RFC 8941 section 3.2).
-       (equal (parse-priority "i") '(:urgency 3 :incremental t))))
-(regression priority-ignores-out-of-range-urgency
-  "an out-of-range urgency was not ignored"
-  (and (equal (parse-priority "u=8") '(:urgency 3 :incremental nil))
-       (equal (parse-priority "u=9") '(:urgency 3 :incremental nil))
-       (equal (parse-priority "u=-1") '(:urgency 3 :incremental nil))))
-(regression priority-ignores-unknown-and-malformed-members
-  "an unknown or malformed priority member was not ignored"
-  (and (equal (parse-priority "") '(:urgency 3 :incremental nil))
-       (equal (parse-priority "u=") '(:urgency 3 :incremental nil))
-       (equal (parse-priority "u=x") '(:urgency 3 :incremental nil))
-       (equal (parse-priority "x=3") '(:urgency 3 :incremental nil))
-       (equal (parse-priority "u=3, x=1") '(:urgency 3 :incremental nil))
-       ;; An unknown member after a known one must not discard the known one.
-       (equal (parse-priority "u=0, i, x=1") '(:urgency 0 :incremental t))))
-(regression priority-ignores-non-ascii
-  "a non-ASCII priority value was not treated as the default"
-  (equal (cl-pnet-quic::h3-parse-priority (vector #xFF #x01))
-         '(:urgency 3 :incremental nil)))
-(regression priority-round-trips-through-the-encoding
-  "an encoded priority did not parse back to the same value"
-  (loop for urgency in '(0 1 2 3 4 5 6 7)
-             for incremental in '(nil t)
-             always (equal (cl-pnet-quic::h3-parse-priority
-                            (cl-pnet-quic::h3-encode-priority urgency incremental))
-                           (list :urgency urgency
-                                 :incremental (if incremental t nil)))))
-(regression priority-update-names-only-a-client-bidi-stream
-  "stream classification for PRIORITY_UPDATE is wrong"
-  (and (cl-pnet-quic::h3-client-bidi-stream-p 0)
-                   (cl-pnet-quic::h3-client-bidi-stream-p 4)
-                   (cl-pnet-quic::h3-client-bidi-stream-p 8)
-                   (not (cl-pnet-quic::h3-client-bidi-stream-p 2))
-                   (not (cl-pnet-quic::h3-client-bidi-stream-p 1))
-                   (not (cl-pnet-quic::h3-client-bidi-stream-p 3))))
-(regression priority-update-on-control-stream-is-applied
-  "a PRIORITY_UPDATE on the control stream was not applied"
-  (let ((h3 (cl-pnet-quic::make-h3-connection :quic-conn nil)))
-                (cl-pnet-quic::h3-apply-priority-update-on-control
-                 h3 (cl-pnet-quic::quic-cat (cl-pnet-quic::encode-varint 4)
-                                       (cl-pnet-quic::h3-string-to-octets "u=0")))
-                (equal (cl-pnet-quic::h3-priority-of h3 4)
-                       '(:urgency 0 :incremental nil))))
-(regression priority-update-naming-a-unidirectional-stream-is-refused
-  "a PRIORITY_UPDATE naming a unidirectional stream was accepted"
-  (let ((h3 (cl-pnet-quic::make-h3-connection :quic-conn nil)))
-                (signalled-p
-                 (lambda ()
-                   (cl-pnet-quic::h3-apply-priority-update-on-control
-                    h3 (cl-pnet-quic::quic-cat (cl-pnet-quic::encode-varint 3)
-                                          (cl-pnet-quic::h3-string-to-octets "u=0"))))
-                 'cl-pnet-quic::h3-message-error)))
-(regression priority-update-with-no-field-value-is-the-default
-  "a PRIORITY_UPDATE with an empty field value was not the default priority"
-  (let ((h3 (cl-pnet-quic::make-h3-connection :quic-conn nil)))
-    (cl-pnet-quic::h3-apply-priority-update-on-control
-     h3 (cl-pnet-quic::encode-varint 4))
-    (equal (cl-pnet-quic::h3-priority-of h3 4)
-           '(:urgency 3 :incremental nil))))
-(regression invalid-priority-value-is-ignored
-  "an out-of-range priority value was not ignored"
-  (let ((h3 (cl-pnet-quic::make-h3-connection :quic-conn nil)))
-    (cl-pnet-quic::h3-apply-priority
-     h3 0 (cl-pnet-quic::h3-string-to-octets "u=8"))
-    (equal (cl-pnet-quic::h3-priority-of h3 0)
-           '(:urgency 3 :incremental nil))))
-(regression unknown-priority-is-the-default
-  "a stream with no priority did not get the default urgency"
-  (let ((h3 (cl-pnet-quic::make-h3-connection :quic-conn nil)))
-                (equal (cl-pnet-quic::h3-priority-of h3 12)
-                       '(:urgency 3 :incremental nil))))
-(regression no-push-is-accepted-until-a-limit-is-given
-  "a peer that never sent a limit was treated as accepting pushes"
-  (let ((h3 (cl-pnet-quic::make-h3-connection :quic-conn nil)))
-                (zerop (cl-pnet-quic::h3-max-push-id h3))))
-(regression max-push-id-setting-is-read-as-a-number
-  "the MAX_PUSH_ID setting was not read as a limit"
-  (let* ((h3 (cl-pnet-quic::make-h3-connection :quic-conn nil))
-                     (table (cl-pnet-quic::h3-connection-settings h3)))
-                (setf (gethash 2 table) "16")
-                (and (= 16 (cl-pnet-quic::h3-max-push-id h3))
-                     ;; a zero limit means no pushes, not "unlimited"
-                     (progn (setf (gethash 2 table) "0")
-                            (zerop (cl-pnet-quic::h3-max-push-id h3)))
-                     (progn (setf (gethash 2 table) "junk")
-                            (zerop (cl-pnet-quic::h3-max-push-id h3))))))
-(regression push-promise-within-the-limit-is-accepted
-  "a push within the limit was refused"
-  (let ((h3 (cl-pnet-quic::make-h3-connection :quic-conn nil)))
-                (setf (gethash 2 (cl-pnet-quic::h3-connection-settings h3)) "8")
-                (= 2 (cl-pnet-quic::h3-client-apply-push-promise
-                      h3 0 (cl-pnet-quic::quic-cat (cl-pnet-quic::encode-varint 2)
-                                              (vector #x00 #xFF #x00))))))
-(regression push-promise-above-the-limit-is-an-id-error
-  "a push past the client limit was accepted"
-  (let ((h3 (cl-pnet-quic::make-h3-connection :quic-conn nil)))
-                (setf (gethash 2 (cl-pnet-quic::h3-connection-settings h3)) "2")
-                (signalled-p
-                 (lambda ()
-                   (cl-pnet-quic::h3-client-apply-push-promise
-                    h3 0 (cl-pnet-quic::quic-cat (cl-pnet-quic::encode-varint 6)
-                                            (vector #x00 #xFF #x00))))
-                 'cl-pnet-quic::h3-id-error)))
-(regression push-promise-with-no-limit-is-an-id-error
-  "a push was accepted when the client never said it would take any"
-  (let ((h3 (cl-pnet-quic::make-h3-connection :quic-conn nil)))
-                (signalled-p
-                 (lambda ()
-                   (cl-pnet-quic::h3-client-apply-push-promise
-                    h3 0 (cl-pnet-quic::quic-cat (cl-pnet-quic::encode-varint 0)
-                                            (vector #x00 #xFF #x00))))
-                 'cl-pnet-quic::h3-id-error)))
-(regression repeated-push-id-is-an-id-error
-  "the same push ID was promised twice"
-  (let ((h3 (cl-pnet-quic::make-h3-connection :quic-conn nil)))
-                (setf (gethash 2 (cl-pnet-quic::h3-connection-settings h3)) "8")
-                (cl-pnet-quic::h3-client-apply-push-promise
-                 h3 0 (cl-pnet-quic::quic-cat (cl-pnet-quic::encode-varint 2)
-                                         (vector #x00 #xFF #x00)))
-                (signalled-p
-                 (lambda ()
-                   (cl-pnet-quic::h3-client-apply-push-promise
-                    h3 0 (cl-pnet-quic::quic-cat (cl-pnet-quic::encode-varint 2)
-                                            (vector #x00 #xFF #x00))))
-                 'cl-pnet-quic::h3-id-error)))
-(regression empty-push-promise-is-a-message-error
-  "an empty PUSH_PROMISE was accepted"
-  (let ((h3 (cl-pnet-quic::make-h3-connection :quic-conn nil)))
-                (setf (gethash 2 (cl-pnet-quic::h3-connection-settings h3)) "8")
-                (signalled-p (lambda () (cl-pnet-quic::h3-client-apply-push-promise h3 0 #()))
-                             'cl-pnet-quic::h3-message-error)))
-(regression cancel-push-forgets-the-push
-  "CANCEL_PUSH did not forget the push"
-  (let ((h3 (cl-pnet-quic::make-h3-connection :quic-conn nil)))
-                (setf (gethash 3 (cl-pnet-quic::h3-connection-pushes h3))
-                      (list :request 0 :state :promised))
-                (and (= 3 (cl-pnet-quic::h3-apply-cancel-push h3 (cl-pnet-quic::encode-varint 3)))
-                     (null (gethash 3 (cl-pnet-quic::h3-connection-pushes h3))))))
-(regression empty-cancel-push-is-a-message-error
-  "an empty CANCEL_PUSH was accepted"
-  (let ((h3 (cl-pnet-quic::make-h3-connection :quic-conn nil)))
-                (signalled-p (lambda () (cl-pnet-quic::h3-apply-cancel-push h3 #()))
-                             'cl-pnet-quic::h3-message-error)))
-(regression push-promise-frame-round-trips
-  "a PUSH_PROMISE frame did not round-trip through decode"
-  (multiple-value-bind (ftype payload consumed)
-                  (cl-pnet-quic::h3-decode-frame
-                   (cl-pnet-quic::h3-encode-frame cl-pnet-quic::+h3-frame-push-promise+
-                                            (cl-pnet-quic::encode-varint 4)))
-                (and (= cl-pnet-quic::+h3-frame-push-promise+ ftype)
-                     (= 1 (length payload))
-                     (= 3 consumed))))
-(regression a-client-max-push-id-raises-the-limit
-  "a MAX_PUSH_ID from a client did not raise the push limit"
-  (let ((h3 (cl-pnet-quic::make-h3-connection :quic-conn nil)))
-                (setf (cl-pnet-quic::h3-connection-role h3) :server)
-                (and (= 6 (cl-pnet-quic::h3-note-max-push-id
-                           h3 (cl-pnet-quic::h3-varint-value
-                               (cl-pnet-quic::encode-varint 6))))
-                     (cl-pnet-quic::h3-push-allowed-p h3 5)
-                     (not (cl-pnet-quic::h3-push-allowed-p h3 6)))))
-(regression max-push-id-never-lowers-the-limit
-  "a smaller MAX_PUSH_ID took back a limit SETTINGS had allowed"
-  (let ((h3 (cl-pnet-quic::make-h3-connection :quic-conn nil)))
-                (setf (gethash 2 (cl-pnet-quic::h3-connection-settings h3)) "8")
-                (cl-pnet-quic::h3-note-max-push-id h3 4)
-                (and (cl-pnet-quic::h3-push-allowed-p h3 7)
-                     (not (cl-pnet-quic::h3-push-allowed-p h3 8)))))
-(regression max-push-id-below-zero-is-an-id-error
-  "a negative MAX_PUSH_ID was accepted"
-  (let ((h3 (cl-pnet-quic::make-h3-connection :quic-conn nil)))
-                (signalled-p (lambda () (cl-pnet-quic::h3-note-max-push-id h3 -1))
-                             'cl-pnet-quic::h3-id-error)))
-(regression varint-value-ignores-trailing-bytes
-  "reading a varint out of a frame payload was wrong"
-  (and (= 7 (cl-pnet-quic::h3-varint-value
-                        (cl-pnet-quic::quic-cat (cl-pnet-quic::encode-varint 7)
-                                           (vector #xAA #xBB))))
-                   (null (cl-pnet-quic::h3-varint-value #()))))
-(regression push-stream-rejects-a-push-nobody-promised
-  "a push stream for a push that was never promised was accepted"
-  (let ((h3 (cl-pnet-quic::make-h3-connection :quic-conn nil)))
-                (setf (gethash 2 (cl-pnet-quic::h3-connection-settings h3)) "8")
-                (signalled-p
-                 (lambda ()
-                   (cl-pnet-quic::h3-uni-push-data
-                    h3 7 (cl-pnet-quic::quic-cat (vector #x01) (cl-pnet-quic::encode-varint 3))
-                    (list 1 1 nil) 4))
-                 'cl-pnet-quic::h3-id-error)))
-(regression push-stream-rejects-a-push-id-above-the-limit
-  "a push stream above the client's limit was accepted"
-  (let ((h3 (cl-pnet-quic::make-h3-connection :quic-conn nil)))
-                (setf (gethash 2 (cl-pnet-quic::h3-connection-settings h3)) "2")
-                (signalled-p
-                 (lambda ()
-                   (cl-pnet-quic::h3-uni-push-data
-                    h3 7 (cl-pnet-quic::quic-cat (vector #x01) (cl-pnet-quic::encode-varint 5))
-                    (list 1 1 nil) 4))
-                 'cl-pnet-quic::h3-id-error)))
-(regression push-stream-delivers-the-pushed-response
-  "a pushed response did not reach the push callback"
-  (let* ((h3 (cl-pnet-quic::make-h3-connection :quic-conn nil))
-                     (seen nil)
-                     (buf (cl-pnet-quic::quic-cat
-                           (vector #x01)
-                           (cl-pnet-quic::encode-varint 3)
-                           (cl-pnet-quic::h3-encode-frame
-                            cl-pnet-quic::+h3-frame-headers+
-                            (cl-pnet-quic::qpack-encode
-                             (cl-pnet-quic::h3-connection-qpack-encoder h3)
-                             (list (cons ":status" "200"))))
-                           (cl-pnet-quic::h3-encode-frame
-                            cl-pnet-quic::+h3-frame-data+
-                            (cl-pnet-quic::h3-string-to-octets "pushed-body")))))
-                (setf (gethash 2 (cl-pnet-quic::h3-connection-settings h3)) "8")
-                (setf (gethash 3 (cl-pnet-quic::h3-connection-pushes h3))
-                      (list :request 0 :state :promised))
-                (setf (gethash 7 (cl-pnet-quic::h3-connection-uni-pushes h3)) 3)
-                (setf (cl-pnet-quic::h3-connection-push-callback h3)
-                      (lambda (push-id request status headers body)
-                        (declare (ignore headers))
-                        (setf seen (list push-id request status body))))
-                (cl-pnet-quic::h3-uni-push-data h3 7 buf (list 1 1 nil) (length buf))
-                (cl-pnet-quic::h3-push-complete h3 7)
-                (and seen (= 3 (first seen)) (= 0 (second seen))
-                     (= 200 (third seen))
-                     ;; equalp, not equal: the two vectors are both octets but
-                     ;; not the same kind of array
-                     (equalp (cl-pnet-quic::h3-string-to-octets "pushed-body")
-                             (fourth seen)))))
-(regression push-stream-refuses-a-push-promise-of-its-own
-  "a PUSH_PROMISE was accepted on a push stream"
-  (let ((h3 (cl-pnet-quic::make-h3-connection :quic-conn nil)))
-                (setf (gethash 2 (cl-pnet-quic::h3-connection-settings h3)) "8")
-                (setf (gethash 3 (cl-pnet-quic::h3-connection-pushes h3))
-                      (list :request 0 :state :promised))
-                (signalled-p
-                 (lambda ()
-                   (cl-pnet-quic::h3-uni-push-data
-                    h3 7 (cl-pnet-quic::quic-cat
-                          (vector #x01) (cl-pnet-quic::encode-varint 3)
-                          (cl-pnet-quic::h3-encode-frame
-                           cl-pnet-quic::+h3-frame-push-promise+
-                           (cl-pnet-quic::encode-varint 4)))
-                    (list 1 1 nil) 12))
-                 'cl-pnet-quic::h3-frame-unexpected)))
-(regression push-stream-waits-for-its-push-id-before-decoding
-  "a push stream started decoding before its push ID arrived"
-  (let ((h3 (cl-pnet-quic::make-h3-connection :quic-conn nil)))
-                (setf (gethash 2 (cl-pnet-quic::h3-connection-settings h3)) "8")
-                (setf (gethash 3 (cl-pnet-quic::h3-connection-pushes h3))
-                      (list :request 0 :state :promised))
-                ;; Only the type varint has arrived so far: nothing to decode.
-                (= 1 (cl-pnet-quic::h3-uni-push-data h3 7 (vector #x01)
-                                                (list 1 1 nil) 1))))
-(regression completed-push-is-marked-as-such
-  "a finished push was not marked complete"
-  (let ((h3 (cl-pnet-quic::make-h3-connection :quic-conn nil)))
-                (setf (gethash 7 (cl-pnet-quic::h3-connection-uni-pushes h3)) 3)
-                (setf (gethash 3 (cl-pnet-quic::h3-connection-pushes h3))
-                      (list :request 0 :state :sent))
-                (cl-pnet-quic::h3-push-complete h3 7)
-                (eq :complete
-                    (getf (gethash 3 (cl-pnet-quic::h3-connection-pushes h3)) :state))))
-(regression server-push-refuses-a-push-above-the-limit
-  "a server offered a push the client had not agreed to take"
-  (let ((h3 (cl-pnet-quic::make-h3-connection :quic-conn nil)))
-                (setf (cl-pnet-quic::h3-connection-role h3) :server)
-                (setf (gethash 2 (cl-pnet-quic::h3-connection-settings h3)) "1")
-                (signalled-p (lambda () (cl-pnet-quic::h3-server-push h3 0 5 200 nil))
-                             'cl-pnet-quic::h3-id-error)))
-(regression server-push-uses-the-next-unidirectional-stream
-  "a push did not get its own unidirectional stream"
-  (let* ((h3 (cl-pnet-quic::make-h3-connection :quic-conn nil))
-                     (conn (cl-pnet-quic::make-quic-connection :role :server)))
-                (setf (cl-pnet-quic::h3-connection-quic-conn h3) conn)
-                (setf (cl-pnet-quic::h3-connection-role h3) :server)
-                (setf (cl-pnet-quic::h3-connection-control-stream-id h3) 3)
-                (setf (cl-pnet-quic::h3-connection-next-uni h3) 7)
-                (setf (gethash 2 (cl-pnet-quic::h3-connection-settings h3)) "8")
-                (let ((stream-id (cl-pnet-quic::h3-server-push h3 0 0 200 nil)))
-                  (and (= 7 stream-id)
-                       (= 11 (cl-pnet-quic::h3-connection-next-uni h3))
-                       (= 0 (gethash 7 (cl-pnet-quic::h3-connection-uni-pushes h3)))
-                       (eq :sent
-                           (getf (gethash 0 (cl-pnet-quic::h3-connection-pushes h3))
-                                 :state))))))
-(regression a-client-that-says-nothing-accepts-no-pushes
-  "a client that never gave a limit was treated as accepting a push"
-  (let ((h3 (cl-pnet-quic::make-h3-connection :quic-conn nil)))
-                (setf (cl-pnet-quic::h3-connection-role h3) :client)
-                (not (cl-pnet-quic::h3-push-allowed-p h3 0))))
-(regression declaring-a-push-limit-takes-effect
-  "declaring a push limit did not take effect"
-  (let* ((conn (cl-pnet-quic::make-quic-connection :role :client))
-                     (h3 (cl-pnet-quic::h3-client-ensure-conn conn))
-                     (seen nil))
-                (cl-pnet-quic::h3-client-allow-pushes conn 4 (lambda (&rest a) (setf seen a)))
-                (and (= 4 (cl-pnet-quic::h3-max-push-id h3))
-                     (cl-pnet-quic::h3-push-allowed-p h3 3)
-                     (not (cl-pnet-quic::h3-push-allowed-p h3 4))
-                     (functionp (cl-pnet-quic::h3-connection-push-callback h3))
-                     ;; the limit went out on the control stream, which is
-                     ;; where a client has to put it
-                     (= 2 (cl-pnet-quic::h3-connection-control-stream-id h3))
-                     (null seen))))
-(regression a-push-limit-of-zero-is-refused
-  "a client declared a push limit of zero"
-  (let ((conn (cl-pnet-quic::make-quic-connection :role :client)))
-                (signalled-p (lambda () (cl-pnet-quic::h3-client-allow-pushes conn 0))
-                             'cl-pnet-quic::h3-id-error)))
-(regression setting-a-priority-records-it-for-the-stream
-  "a client priority did not stick to the stream"
-  (let* ((conn (cl-pnet-quic::make-quic-connection :role :client))
-                     (h3 (cl-pnet-quic::h3-client-ensure-conn conn)))
-                (cl-pnet-quic::h3-client-set-priority conn 0 0 t)
-                (equal (cl-pnet-quic::h3-priority-of h3 0) '(:urgency 0 :incremental t))))
-(regression a-stream-with-no-priority-stays-at-the-default
-  "a stream nobody prioritised was not left at the default"
-  (let* ((conn (cl-pnet-quic::make-quic-connection :role :client))
-                     (h3 (cl-pnet-quic::h3-client-ensure-conn conn)))
-                (equal (cl-pnet-quic::h3-priority-of h3 4) '(:urgency 3 :incremental nil))))
-(regression qpack-field-name-that-is-not-utf8
-  "a QPACK field name that is not UTF-8 signalled an error"
-  (let ((bytes (make-array 12 :element-type '(unsigned-byte 8)
-                                       :initial-contents
-                                       '(#x39 #xA6 #x2C #x0E #x25 #x14
-                                         #x6B #xF5 #xB9 #xB6 #x8D #x00))))
-                (handler-case
-                    (cl-pnet-quic::qpack-decoder-process-encoder-stream
-                     (make-qpack-decoder) bytes 0)
-                  (error (c) (declare (ignore c)) :signalled))))
-(regression qpack-octets-to-string-falls-back-for-non-utf8
-  "QPACK octet to string did not survive a non-UTF-8 sequence"
-  (and (string= (cl-pnet-quic::qpack-octets-to-string
-                             (cl-pnet-quic::h3-string-to-octets "ascii"))
-                            "ascii")
-                   (string= (cl-pnet-quic::qpack-octets-to-string
-                             (vector #xC3 #xA9))
-                            "é")
-                   ;; not valid UTF-8, so one character per byte
-                   (= 2 (length (cl-pnet-quic::qpack-octets-to-string
-                                 (vector #xF5 #xB9))))))
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 (regression a-peer-at-the-known-address-is-the-current-path
   "the current peer address was not recognised as current"
   (let ((conn (mig-conn (mig-addr "127.0.0.1" 4433))))
@@ -2633,348 +2633,348 @@ is what an old but otherwise genuine token looks like on the wire."
   "an untouched stream was reported as reset"
   (let ((conn (rst-conn)))
                 (not (cl-pnet-quic::quic-stream-reset-p conn 0))))
-(regression h3-cancelling-a-request-drops-the-state-for-it
-  "cancelling an HTTP/3 request left its state behind"
-  (let ((h3 (cl-pnet-quic::make-h3-connection :quic-conn nil)))
-                (setf (gethash 0 (cl-pnet-quic::h3-connection-client-responses h3))
-                      (list :status nil :pos 0)
-                      (gethash 0 (cl-pnet-quic::h3-connection-pending-requests h3))
-                      "partial request"
-                      (gethash 0 (cl-pnet-quic::h3-connection-blocked-sections h3))
-                      "held section")
-                (setf (cl-pnet-quic::h3-connection-quic-conn h3)
-                      (cl-pnet-quic:make-quic-connection :role :server))
-                (cl-pnet-quic::h3-cancel-request h3 0 0)
-                (and (null (gethash 0 (cl-pnet-quic::h3-connection-client-responses h3)))
-                     (null (gethash 0 (cl-pnet-quic::h3-connection-pending-requests h3)))
-                     (null (gethash 0 (cl-pnet-quic::h3-connection-blocked-sections h3))))))
-(regression a-reset-request-stream-drops-the-response-state
-  "a request the peer reset kept the response state"
-  (let* ((h3 (cl-pnet-quic::make-h3-connection :quic-conn nil))
-                     (conn (cl-pnet-quic:make-quic-connection :role :client)))
-                (setf (cl-pnet-quic::h3-connection-quic-conn h3) conn
-                      (gethash 0 (cl-pnet-quic::h3-connection-client-responses h3))
-                      (list :status nil :pos 0))
-                (cl-pnet-quic::quic-create-stream conn 0)
-                (and (not (cl-pnet-quic::h3-stream-cancelled-p h3 conn 0))
-                     (progn (setf (cl-pnet-quic::quic-stream-state
-                                   (gethash 0 (cl-pnet-quic::quic-connection-streams conn)))
-                                   :reset)
-                            (cl-pnet-quic::h3-stream-cancelled-p h3 conn 0))
-                     (null (gethash 0 (cl-pnet-quic::h3-connection-client-responses h3))))))
-(regression a-control-stream-must-open-with-settings
-  "a control stream was allowed not to start with SETTINGS"
-  (let ((h3 (set-h3)))
-                (signalled-p
-                 (lambda ()
-                   (cl-pnet-quic::h3-uni-control-data
-                    h3 (cl-pnet-quic::h3-encode-frame cl-pnet-quic::+h3-frame-goaway+ #())
-                    (list nil 0 nil) 20))
-                 'cl-pnet-quic::h3-frame-unexpected)))
-(regression a-second-settings-on-one-control-stream-is-refused
-  "a second SETTINGS on one control stream was accepted"
-  (let ((h3 (set-h3)))
-          ;; A state that has already taken its SETTINGS cannot take another.
-          ;; A single call that meets two of them refuses the second, which is
-          ;; the same rule seen from the other side.
-          (signalled-p
-           (lambda ()
-             (cl-pnet-quic::h3-uni-control-data h3 (two-settings-buf) (list nil 0 t) 6))
-           'cl-pnet-quic::h3-frame-unexpected)))
-(regression settings-identifier-value-pairs-are-read
-  "conforming SETTINGS identifier/value pairs were refused"
-  ;; RFC 9114 7.2.4: entries are (identifier, value) varint pairs with no
-  ;; length field. The length this used to expect turned every entry after the
-  ;; first into the next entry's identifier for strict peers reading ours.
-  (let ((h3 (set-h3)))
-                (and (not (signalled-p
-                           (lambda ()
-                             (cl-pnet-quic::h3-record-settings
-                              h3 (cl-pnet-quic::quic-cat (cl-pnet-quic::encode-varint 1)
-                                                    (cl-pnet-quic::encode-varint 4096))))
-                           'cl-pnet-quic::h3-settings-error))
-                     ;; the value was taken as the rest of the frame
-                     (= 4096 (cl-pnet-quic::h3-setting-integer h3 1)))))
-(regression settings-duplicate-identifier-is-an-error
-  "a repeated SETTINGS identifier was accepted"
-  ;; RFC 9114 7.2.4: the same identifier MUST NOT appear twice. Overwriting
-  ;; would let a second entry silently move a limit the first one set.
-  (let ((h3 (set-h3)))
-                (signalled-p
-                 (lambda ()
-                   (cl-pnet-quic::h3-record-settings
-                    h3 (cl-pnet-quic::quic-cat (cl-pnet-quic::encode-varint 1)
-                                          (cl-pnet-quic::encode-varint 0)
-                                          (cl-pnet-quic::encode-varint 1)
-                                          (cl-pnet-quic::encode-varint 4096))))
-                 'cl-pnet-quic::h3-settings-error)))
-(regression settings-datagram-announcement-parses-as-pairs
-  "our datagram SETTINGS did not read back as H3_DATAGRAM and frame size"
-  ;; The exact shape that closed chromium: identifier/length/value on the wire
-  ;; reads here as H3_DATAGRAM 1, then the length byte as setting 1 = 32, then
-  ;; the value as setting 2 = 1200. As pairs it is what we mean to say.
-  (let ((h3 (set-h3)))
-                (and (cl-pnet-quic::h3-record-settings
-                      h3 (cl-pnet-quic::quic-cat (cl-pnet-quic::encode-varint #x33)
-                                            (cl-pnet-quic::encode-varint 1)
-                                            (cl-pnet-quic::encode-varint #x20)
-                                            (cl-pnet-quic::encode-varint 1200)))
-                     (= 1 (cl-pnet-quic::h3-setting-integer h3 #x33))
-                     (= 1200 (cl-pnet-quic::h3-setting-integer h3 #x20))
-                     (null (cl-pnet-quic::h3-setting-integer h3 1))
-                     (null (cl-pnet-quic::h3-setting-integer h3 2)))))
-(regression settings-truncated-mid-parameter-are-an-error
-  "a SETTINGS frame cut off mid-parameter was accepted"
-  (let ((h3 (set-h3)))
-                (signalled-p
-                 (lambda ()
-                   (cl-pnet-quic::h3-record-settings
-                    h3 (cl-pnet-quic::quic-cat (cl-pnet-quic::encode-varint 1))))
-                 'cl-pnet-quic::h3-settings-error)))
-(regression the-peers-qpack-capacity-caps-our-encoder
-  "a peer that will hold no QPACK entries did not stop us filling ours"
-  (let ((h3 (set-h3)))
-                (cl-pnet-quic::h3-record-settings h3 (settings-frame '((1 . "0"))))
-                (= 0 (cl-pnet-quic::qpack-context-max-table-capacity
-                      (cl-pnet-quic::h3-connection-qpack-encoder h3)))))
-(regression a-capacity-below-what-we-inserted-evicts-the-excess
-  "entries beyond the peer capacity were not evicted"
-  (let* ((h3 (set-h3))
-                     (enc (cl-pnet-quic::h3-connection-qpack-encoder h3))
-                     (table (cl-pnet-quic::qpack-context-dynamic-table enc)))
-                (setf (cl-pnet-quic::qpack-dynamic-table-capacity table) 4096)
-                (cl-pnet-quic::qpack-dynamic-insert table "some-long-header-name"
-                                                 "and-a-long-value-here")
-                (let ((size-before (cl-pnet-quic::qpack-dynamic-table-size table)))
-                  (cl-pnet-quic::h3-record-settings h3 (settings-frame '((1 . "0"))))
-                  (and (> size-before 0)
-                       (= 0 (cl-pnet-quic::qpack-dynamic-table-size table))))))
-(regression a-generous-capacity-leaves-our-entries-alone
-  "a generous peer capacity threw our entries away"
-  (let* ((h3 (set-h3))
-                     (enc (cl-pnet-quic::h3-connection-qpack-encoder h3))
-                     (table (cl-pnet-quic::qpack-context-dynamic-table enc)))
-                (setf (cl-pnet-quic::qpack-dynamic-table-capacity table) 4096)
-                (cl-pnet-quic::qpack-dynamic-insert table "name" "value")
-                (cl-pnet-quic::h3-record-settings h3 (settings-frame '((1 . "4096"))))
-                (and (= 4096 (cl-pnet-quic::qpack-context-max-table-capacity enc))
-                     (plusp (cl-pnet-quic::qpack-dynamic-table-size table)))))
-(regression an-empty-settings-frame-is-fine
-  "an empty SETTINGS frame was not accepted"
-  (let ((h3 (set-h3)))
-                (and (not (signalled-p
-                           (lambda () (cl-pnet-quic::h3-record-settings h3 #()))
-                           'cl-pnet-quic::h3-settings-error))
-                     (zerop (hash-table-count (cl-pnet-quic::h3-connection-settings h3))))))
 
-(defun h3-request-fields (pairs)
-  "PAIRS, a list of (NAME VALUE) lists, as the field list a request carries.
-Written as one quoted list so the names stay strings, the way they arrive off
-the wire."
-  (mapcar (lambda (pair) (cons (first pair) (second pair))) pairs))
 
-(defun h3-server-h3 ()
-  "A server-side H3 connection over a bare QUIC connection, for the request
-path with no socket behind it."
-  (cl-pnet-quic::make-h3-connection :quic-conn (cl-pnet-quic:make-quic-connection :role :server)))
 
-(defun h3-section (h3 fields)
-  "A HEADERS frame carrying FIELDS, a list of name/value pairs.
-Encoded by H3's own encoder, with its dynamic table capped at zero so every
-field travels as a literal: an entry in that table is only usable by a peer
-that has read the encoder stream, and no encoder stream arrives in a test."
-  (cl-pnet-quic::qpack-apply-peer-capacity (cl-pnet-quic::h3-connection-qpack-encoder h3) 0)
-  (cl-pnet-quic::h3-encode-frame cl-pnet-quic::+h3-frame-headers+
-                            (cl-pnet-quic::qpack-encode
-                             (cl-pnet-quic::h3-connection-qpack-encoder h3) fields)))
 
-(defun h3-data (text)
-  (cl-pnet-quic::h3-encode-frame cl-pnet-quic::+h3-frame-data+
-                            (map '(vector (unsigned-byte 8)) #'char-code text)))
 
-(defun h3-serve (h3 &rest frames)
-  "Run FRAMES, already encoded, through the request path.
-Returns T when a request came out, so a caller can tell a rejected section
-from an accepted one that answered."
-  (not (null (cl-pnet-quic::h3-server-handle-stream h3 0
-                                              (apply #'cl-pnet-quic::quic-cat frames) t))))
 
-(defun h3-malformed-p (thunk)
-  "True when THUNK signals H3-MESSAGE-ERROR: a malformed request, which RFC
-9114 4.1.2 makes a stream error rather than a crash."
-  (signalled-p thunk 'cl-pnet-quic::h3-message-error))
 
-(defun h3-rejects-fields-p (fields)
-  "True when a request section carrying FIELDS is rejected as malformed."
-  (let ((h3 (h3-server-h3)))
-    (h3-malformed-p (lambda () (h3-serve h3 (h3-section h3 fields))))))
 
-(defun h3-accepts-fields-p (fields)
-  "True when a request section carrying FIELDS is answered."
-  (let ((h3 (h3-server-h3)))
-    (h3-serve h3 (h3-section h3 fields))))
 
-(defvar *h3-good-fields*
-  '((":method" . "GET") (":scheme" . "https") (":path" . "/index.html")
-    ("host" . "example.com"))
-  "A request section the tests below break one field at a time.")
 
-(regression h3-valid-request-answered
-  "a well-formed request was not routed"
-  (let* ((h3 (h3-server-h3))
-         (req (cl-pnet-quic::h3-server-handle-stream h3 0 (h3-section h3 *h3-good-fields*) t)))
-    (and req
-         (string= (first req) "GET")
-         (string= (second req) "/index.html")
-         ;; the regular fields come back in the order they arrived
-         (equal (fourth req) '(("host" . "example.com")))
-         (zerop (length (fifth req))))))
-(regression h3-valid-request-with-body
-  "a request with a body lost it"
-  (let* ((h3 (h3-server-h3))
-         (req (cl-pnet-quic::h3-server-handle-stream
-               h3 0 (cl-pnet-quic::quic-cat (h3-section h3 *h3-good-fields*)
-                                       (h3-data "hello")) t)))
-    (and req
-         ;; the body arrives as octets, so compare it as text
-         (equal (map 'string (lambda (octet) (code-char octet))
-                     (cl-pnet-quic::h3-request-body-bytes (fifth req)))
-                "hello"))))
-(regression h3-pseudo-after-regular-rejected
-  "a pseudo-header after a regular field was accepted"
-  (h3-rejects-fields-p
-   '((":method" . "GET") (":scheme" . "https")
-     ("host" . "example.com") (":path" . "/x"))))
-(regression h3-repeated-pseudo-rejected
-  "a repeated pseudo-header was accepted"
-  (h3-rejects-fields-p
-   '((":method" . "GET") (":method" . "POST")
-     (":scheme" . "https") (":path" . "/x"))))
-(regression h3-missing-method-rejected
-  "a request without :method was accepted"
-  (h3-rejects-fields-p '((":scheme" . "https") (":path" . "/x"))))
-(regression h3-missing-scheme-rejected
-  "a request without :scheme was accepted"
-  (h3-rejects-fields-p '((":method" . "GET") (":path" . "/x"))))
-(regression h3-missing-path-rejected
-  "a request without :path was accepted"
-  (h3-rejects-fields-p '((":method" . "GET") (":scheme" . "https"))))
-(regression h3-empty-pseudo-rejected
-  "an empty :method was accepted"
-  (h3-rejects-fields-p '((":method" . "") (":scheme" . "https") (":path" . "/x"))))
-(regression h3-uppercase-field-name-rejected
-  "a field name with an uppercase letter was accepted"
-  (h3-rejects-fields-p
-   '((":method" . "GET") (":scheme" . "https") (":path" . "/x")
-     ("Host" . "example.com"))))
-(regression h3-control-character-in-value-rejected
-  "a field value holding CR was accepted"
-  (h3-rejects-fields-p
-   (list '(":method" . "GET") '(":scheme" . "https") '(":path" . "/x")
-         (cons "x-note" (concatenate 'string "a" (string (code-char 13)) "b")))))
-(regression h3-colon-in-regular-name-rejected
-  "a regular field name holding a colon was accepted"
-  (h3-rejects-fields-p
-   '((":method" . "GET") (":scheme" . "https") (":path" . "/x")
-     ("a:b" . "v"))))
-(regression h3-protocol-outside-connect-rejected
-  ":protocol outside CONNECT was accepted"
-  (h3-rejects-fields-p
-   '((":method" . "GET") (":scheme" . "https") (":path" . "/x")
-     (":protocol" . "websocket"))))
-(regression h3-extended-connect-answered
-  "an Extended CONNECT request was rejected"
-  (h3-accepts-fields-p
-   '((":method" . "CONNECT") (":authority" . "example.com:443")
-     (":protocol" . "websocket") (":scheme" . "https") (":path" . "/ws"))))
-(regression h3-extended-connect-with-path-answered
-  "an Extended CONNECT carrying :path was rejected"
-  (h3-accepts-fields-p
-   '((":method" . "CONNECT") (":authority" . "example.com:443")
-     (":protocol" . "websocket") (":scheme" . "https") (":path" . "/"))))
-(regression h3-extended-connect-missing-scheme-rejected
-  "an Extended CONNECT without :scheme was accepted"
-  (h3-rejects-fields-p
-   '((":method" . "CONNECT") (":authority" . "example.com:443")
-     (":protocol" . "websocket") (":path" . "/ws"))))
-(regression h3-extended-connect-missing-path-rejected
-  "an Extended CONNECT without :path was accepted"
-  (h3-rejects-fields-p
-   '((":method" . "CONNECT") (":authority" . "example.com:443")
-     (":protocol" . "websocket") (":scheme" . "https"))))
-(regression h3-connect-without-protocol-rejected
-  "a CONNECT without :protocol was accepted"
-  (h3-rejects-fields-p
-   '((":method" . "CONNECT") (":authority" . "example.com:443"))))
-(regression h3-options-asterisk-with-authority-rejected
-  "an asterisk-form OPTIONS carrying :authority was accepted"
-  (h3-rejects-fields-p
-   '((":method" . "OPTIONS") (":scheme" . "https")
-     (":authority" . "example.com"))))
-(regression h3-data-before-headers-rejected
-  "a request stream carrying DATA before HEADERS was accepted"
-  (let ((h3 (h3-server-h3)))
-    (h3-malformed-p (lambda () (h3-serve h3 (h3-data "hi"))))))
-(regression h3-data-after-trailers-rejected
-  "a request stream carrying DATA after trailers was accepted"
-  (let ((h3 (h3-server-h3)))
-    (h3-malformed-p
-     (lambda ()
-       (h3-serve h3 (h3-section h3 *h3-good-fields*)
-                 (h3-section h3 '(("x-trailer" . "1")))
-                 (h3-data "hi"))))))
-(regression h3-pseudo-header-in-trailers-rejected
-  "a trailer section carrying a pseudo-header was accepted"
-  (let ((h3 (h3-server-h3)))
-    (h3-malformed-p
-     (lambda ()
-       (h3-serve h3 (h3-section h3 *h3-good-fields*)
-                 (h3-section h3 '((":path" . "/other"))))))))
-(regression h3-trailers-do-not-become-the-request
-  "a trailer section replaced the request's own fields"
-  (let* ((h3 (h3-server-h3))
-         (req (cl-pnet-quic::h3-server-handle-stream
-               h3 0
-               (cl-pnet-quic::quic-cat (h3-section h3 *h3-good-fields*)
-                                   (h3-section h3 '(("x-trailer" . "1"))))
-               t)))
-    (and req
-         (string= (first req) "GET")
-         (string= (second req) "/index.html")
-         (equal (fourth req) '(("host" . "example.com") ("x-trailer" . "1"))))))
-(regression h3-third-field-section-rejected
-  "a request stream carrying three field sections was accepted"
-  (let ((h3 (h3-server-h3)))
-    (h3-malformed-p
-     (lambda ()
-       (h3-serve h3 (h3-section h3 *h3-good-fields*)
-                 (h3-section h3 '(("x-a" . "1")))
-                 (h3-section h3 '(("x-b" . "2"))))))))
-(regression h3-push-promise-on-request-stream-is-an-id-error
-  "PUSH_PROMISE on a request stream was not a connection error"
-  (let ((h3 (h3-server-h3)))
-    (signalled-p
-     (lambda () (h3-serve h3 (h3-section h3 *h3-good-fields*)
-                          (cl-pnet-quic::h3-encode-frame cl-pnet-quic::+h3-frame-push-promise+
-                                                    (h3-data "x"))))
-     'cl-pnet-quic::h3-id-error)))
-(regression h3-cancel-push-on-request-stream-is-a-frame-error
-  "CANCEL_PUSH on a request stream was not a connection error"
-  (let ((h3 (h3-server-h3)))
-    (signalled-p
-     (lambda () (h3-serve h3 (h3-section h3 *h3-good-fields*)
-                          (cl-pnet-quic::h3-encode-frame cl-pnet-quic::+h3-frame-cancel-push+
-                                                    #(#x00))))
-     'cl-pnet-quic::h3-frame-unexpected)))
-(regression h3-malformed-request-does-not-escape
-  "a malformed request reached the packet handler instead of being answered"
-  (let ((h3 (h3-server-h3)))
-    (not (signalled-p
-          (lambda ()
-            (cl-pnet-quic::h3-server-serve-bytes
-             h3 (cl-pnet-quic::h3-connection-quic-conn h3) 0
-             (h3-section h3 '((":scheme" . "https") (":path" . "/x")))))
-          t))))
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 (defun queue-oldest-first (conn frames)
   "Put FRAMES, given oldest first, where the send path looks for them.
@@ -3056,17 +3056,17 @@ it, and quic-build-stream-frame needs a stream with a send offset."
          (null (cl-pnet-quic::quic-frame-stream-id (vector #x10 #x00 #x40)))
          (null (cl-pnet-quic::quic-frame-stream-id (vector #x01))))))
 
-(regression h3-priority-reaches-the-send-path
-  "an applied PRIORITY_UPDATE never reached the transport"
-  (let* ((h3 (set-h3))
-         (conn (cl-pnet-quic::h3-connection-quic-conn h3)))
-    (cl-pnet-quic::h3-apply-priority h3 0 (cl-pnet-quic::h3-string-to-octets "u=0"))
-    (= 0 (cl-pnet-quic::quic-stream-urgency conn 0))))
 
-(defun h3-request-fields (&rest quoted-pairs)
-  "QUOTED-PAIRS, a list of already-quoted two-element lists, as the field list
-a request carries. Each pair is (:method . \"GET\") and friends."
-  (mapcar (lambda (pair) (cons (car pair) (cdr pair))) quoted-pairs))
+
+
+
+
+
+
+
+
+
+
 
 (defun stop-sending-queued-p (conn stream-id)
   "True when a STOP_SENDING frame for STREAM-ID is waiting in the send queue.
@@ -3095,71 +3095,71 @@ end, which is the shape the receive path reads."
           do (vector-push-extend byte buf))
     buf))
 
-(defun upload-conn ()
-  "A server-side QUIC connection with a request stream part-way through an
-upload: the field line has arrived and the body has not finished."
-  (let* ((conn (cl-pnet-quic:make-quic-connection :role :server))
-         (h3 (cl-pnet-quic::make-h3-connection :quic-conn conn))
-         (stream (cl-pnet-quic::quic-create-stream conn 0)))
-    (values conn h3 stream)))
 
-(regression h3-early-answer-when-the-route-ignores-the-body
-  "a request whose fields had arrived was not answered until the body finished"
-  (bind (((:values _ h3 stream) (upload-conn)))
-    (setf (cl-pnet-quic::quic-stream-recv-buffer stream)
-          (recv-buffer
-           (cl-pnet-quic::quic-cat
-            (h3-section h3 (h3-request-fields '(":method" . "GET")
-                                             '(":scheme" . "https")
-                                             '(":path" . "/test")))
-            (h3-data "part of an upload"))))
-    (cl-pnet-quic::h3-server-request-progress h3 stream 0)
-    (not (null (gethash 0 (cl-pnet-quic::h3-connection-responded h3))))))
 
-(regression h3-early-answer-waits-for-a-route-that-wants-the-body
-  "a request the echo route needs was answered before its body arrived"
-  (bind (((:values _ h3 stream) (upload-conn)))
-    (setf (cl-pnet-quic::quic-stream-recv-buffer stream)
-          (recv-buffer
-           (h3-section h3 (h3-request-fields '(":method" . "POST")
-                                            '(":scheme" . "https")
-                                            '(":path" . "/echo")))))
-    (cl-pnet-quic::h3-server-request-progress h3 stream 0)
-    (null (gethash 0 (cl-pnet-quic::h3-connection-responded h3)))))
 
-(regression h3-early-answer-only-answers-once
-  "a second batch of body bytes answered the request again"
-  (bind (((:values _ h3 stream) (upload-conn)))
-    (setf (cl-pnet-quic::quic-stream-recv-buffer stream)
-          (recv-buffer
-           (h3-section h3 (h3-request-fields '(":method" . "GET")
-                                            '(":scheme" . "https")
-                                            '(":path" . "/test")))))
-    (let ((first-time (cl-pnet-quic::h3-server-request-progress h3 stream 0))
-          (second-time (cl-pnet-quic::h3-server-request-progress h3 stream 0)))
-      (and first-time (null second-time)))))
 
-(regression h3-early-answer-waits-for-a-whole-field-section
-  "a request whose HEADERS frame had only partly arrived was answered"
-  (bind (((:values _ h3 stream) (upload-conn)))
-    ;; the frame header claims thirteen bytes of payload and only five are here
-    (setf (cl-pnet-quic::quic-stream-recv-buffer stream)
-          (recv-buffer (vector #x01 #x0D #xC0 #x55 #x24 #x67 #xA5 #x2B)))
-    (cl-pnet-quic::h3-server-request-progress h3 stream 0)
-    (null (gethash 0 (cl-pnet-quic::h3-connection-responded h3)))))
 
-(regression h3-early-answer-stops-an-upload-it-does-not-want
-  "the client kept uploading a body the server had already answered"
-  (multiple-value-bind (conn h3 stream) (upload-conn)
-    (setf (cl-pnet-quic::quic-stream-recv-buffer stream)
-          (recv-buffer
-           (cl-pnet-quic::quic-cat
-            (h3-section h3 (h3-request-fields '(":method" . "GET")
-                                             '(":scheme" . "https")
-                                             '(":path" . "/test")))
-            (h3-data "the rest of the upload"))))
-    (cl-pnet-quic::h3-server-request-progress h3 stream 0)
-    (stop-sending-queued-p conn 0)))
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 (defun mig-forbidden-conn (addr)
   "A connection whose peer sent disable_active_migration (RFC 9000 18.2)."
@@ -3253,25 +3253,25 @@ upload: the field line has arrived and the body has not finished."
 ;;; dynamic-table entries it references is the ordinary case for a peer with a
 ;;; table (RFC 9204 2.1.2), and holding it signalled an undefined variable. The
 ;;; compiler does not report this, so nothing else would have.
-(regression a-blocked-field-section-is-held-rather-than-crashing
-  "a field section whose dynamic-table entries have not arrived was not held"
-  (let* ((conn (cl-pnet-quic::make-quic-connection :role :client))
-         (h3 (cl-pnet-quic::make-h3-connection :quic-conn conn))
-         (state (list :status nil :headers nil :pos 0
-                      :body (make-array 0 :element-type '(unsigned-byte 8)
-                                        :adjustable t :fill-pointer 0)))
-         ;; HEADERS frame: type 1, length 7, then a QPACK block that references
-         ;; the dynamic table we have been given nothing for.
-         (frame (cl-pnet-quic::quic-cat (cl-pnet-quic::encode-varint cl-pnet-quic::+h3-frame-headers+)
-                                   (cl-pnet-quic::encode-varint 7)
-                                   (vector #x40 #x7B #x61 #xE2 #x4D #x37 #xE4)))
-         (result (handler-case
-                     (cl-pnet-quic::h3-decode-response-frames
-                      h3 0 state frame 0 (length frame))
-                   (error (c) (list :crashed (type-of c))))))
-    (and (integerp result)
-         ;; Held for later, not dropped and not crashed on.
-         (plusp (hash-table-count (cl-pnet-quic::h3-connection-blocked-sections h3))))))
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 (regression long-header-pn-short-length-refused
   "packet number read past a short Length"

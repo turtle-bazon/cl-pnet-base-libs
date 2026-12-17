@@ -1328,15 +1328,15 @@ bytes are already in the transcript, only refreshes HANDSHAKE_DONE."
     (quic-complete-server-handshake conn addr first-flight)
     (quic-flush-early-data conn)
     (when first-flight
-      ;; The negotiated protocol owns the streams from here. QUIC knows only
-      ;; that ALPN means engine; H3 and DoQ register themselves with
-      ;; quic-register-stream-protocol.
+      ;; The negotiated protocol owns the streams from here. Protocol modules
+      ;; register themselves with quic-register-stream-protocol.
       (let ((engine (quic-stream-protocol-engine
                      (quic-connection-negotiated-alpn conn))))
-        (if engine
-            (funcall engine conn)
-            (quic-log :warn "no stream engine for ALPN ~S; dropping connection"
-                      (quic-connection-negotiated-alpn conn)))))
+        (when engine
+          (funcall engine conn))
+        (unless engine
+          (quic-log :info "no stream engine registered for ALPN ~S"
+                    (quic-connection-negotiated-alpn conn)))))
     t))
 
 (defun quic-server-handle-client-auth-message (conn addr type msg)
@@ -1771,10 +1771,12 @@ reassembly is still waiting for (chromium's give-up)."
       (setf (quic-connection-recv-app-key conn) key (quic-connection-recv-app-iv conn) iv
             (quic-connection-recv-app-hp conn) hp (quic-connection-recv-app-secret conn)
             (cl-ssl.handshake::handshake-state-tls13-c-ap-traffic-secret state)))
-      ;; 1-RTT data can now arrive, and a client may send its control stream
-      ;; and QPACK streams immediately, so the HTTP/3 state has to exist now
-      ;; rather than when our own handshake finishes.
-      (h3-server-ensure-conn conn)))
+    ;; 1-RTT data can now arrive; let the negotiated protocol initialize any
+    ;; early connection state before the handshake finishes.
+    (let ((hook (quic-stream-protocol-server-init
+                 (quic-connection-negotiated-alpn conn))))
+      (when hook
+        (funcall hook conn)))))
 
 (defconstant +quic-handshake-crypto-chunk+ 1024
   "Largest CRYPTO payload carried in one Handshake packet.

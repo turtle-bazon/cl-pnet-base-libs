@@ -1,4 +1,4 @@
-;;; Deterministic parser fuzzing for the QUIC/H3 wire parsers.
+;;; Deterministic parser fuzzing for the QUIC wire parsers.
 ;;;
 ;;; Run: sbcl --non-interactive --load cl-pnet-quic/tests/test-fuzz-parsers.lisp
 ;;;
@@ -112,41 +112,6 @@ that type, and seed literals would otherwise trip their declarations."
 (defun fuzz-t-tp-one (d)
   (loop for pos from 0 below (length d) do (quic-tp-next d pos)))
 
-(defun fuzz-t-qpack (d) (qpack-decode (make-qpack-decoder) d))
-
-(defun fuzz-t-qpack-enc (d)
-  (cl-pnet-quic::qpack-decoder-process-encoder-stream (make-qpack-decoder) d 0))
-
-(defun fuzz-t-h3-frame (d)
-  (loop for pos from 0 below (length d) do (h3-decode-frame d pos)))
-
-;; The push and priority payloads (RFC 9218 section 7.2, RFC 9114 section 7.2).
-;; A peer chooses both, so the parser has to survive rubbish without crashing.
-;; Priority values are explicitly lenient (unknown members are ignored), so
-;; that fuzzer only asserts that no condition escapes.
-(defvar *fuzz-h3* (make-h3-connection :quic-conn nil))
-
-(defun fuzz-h3-ready ()
-  "Give the fuzz connection a push limit, so PUSH_PROMISE payloads get past
-the limit check and reach the code that has to survive them."
-  (setf (gethash 2 (h3-connection-settings *fuzz-h3*)) "16")
-  *fuzz-h3*)
-
-(defun fuzz-t-priority (d)
-  (h3-parse-priority d))
-
-(defun fuzz-t-push-promise (d)
-  (h3-client-apply-push-promise *fuzz-h3* 0 d))
-
-(defun fuzz-t-cancel-push (d)
-  (h3-apply-cancel-push *fuzz-h3* d))
-
-(defun fuzz-t-priority-update (d)
-  (h3-apply-priority-update-on-control *fuzz-h3* d))
-
-(defun fuzz-t-max-push-id (d)
-  (h3-note-max-push-id *fuzz-h3* (h3-varint-value d)))
-
 (defun fuzz-t-longhdr (d)
   (handler-case (decode-long-header d) (error (c) (declare (ignore c)) nil)))
 
@@ -189,7 +154,6 @@ spurious 'truncated' error on the NEXT frame rather than as a crash."
 (defun fuzz-parsers (&optional (iterations 300))
   "Run every parser fuzz target. Returns total programmer errors found."
   (setf *fuzz-bad* nil)
-  (fuzz-h3-ready)
   (format t "FUZZ ==== parser fuzz, ~A iterations each ====~%" iterations)
   (let ((total 0))
     (incf total (fuzz-parser "varint" #'fuzz-t-varint *fuzz-seeds* iterations))
@@ -197,9 +161,6 @@ spurious 'truncated' error on the NEXT frame rather than as a crash."
     (incf total (fuzz-parser "ack" #'fuzz-t-ack *fuzz-seeds* iterations))
     (incf total (fuzz-parser "tp" #'fuzz-t-tp *fuzz-seeds* iterations))
     (incf total (fuzz-parser "tp-one" #'fuzz-t-tp-one *fuzz-seeds* iterations))
-    (incf total (fuzz-parser "qpack" #'fuzz-t-qpack *fuzz-seeds* iterations))
-    (incf total (fuzz-parser "qpack-encoder" #'fuzz-t-qpack-enc *fuzz-seeds* iterations))
-    (incf total (fuzz-parser "h3-frame" #'fuzz-t-h3-frame *fuzz-seeds* iterations))
     (incf total (fuzz-parser "long-header" #'fuzz-t-longhdr *fuzz-seeds* iterations))
     (incf total (fuzz-parser "long-bounds" #'fuzz-t-bounds *fuzz-seeds* iterations))
     (incf total (fuzz-parser "new-cid" #'fuzz-t-ncid *fuzz-seeds* iterations))
@@ -210,11 +171,6 @@ spurious 'truncated' error on the NEXT frame rather than as a crash."
     (incf total (fuzz-parser "ee-ext" #'fuzz-t-ee-ext *fuzz-seeds* iterations))
     (incf total (fuzz-parser "packet-number" #'fuzz-t-pn *fuzz-seeds* iterations))
     (incf total (fuzz-parser "frame-loop" #'fuzz-t-frames *fuzz-seeds* iterations))
-    (incf total (fuzz-parser "priority" #'fuzz-t-priority *fuzz-seeds* iterations))
-    (incf total (fuzz-parser "push-promise" #'fuzz-t-push-promise *fuzz-seeds* iterations))
-    (incf total (fuzz-parser "cancel-push" #'fuzz-t-cancel-push *fuzz-seeds* iterations))
-    (incf total (fuzz-parser "priority-update" #'fuzz-t-priority-update *fuzz-seeds* iterations))
-    (incf total (fuzz-parser "max-push-id" #'fuzz-t-max-push-id *fuzz-seeds* iterations))
     (format t "FUZZ ==== total programmer errors: ~D ====~%" total)
     (dolist (e *fuzz-bad*)
       (format t "FUZZ BUG ~A ~A~%      ~A~%      input: ~A~%"

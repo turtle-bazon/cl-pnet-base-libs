@@ -120,8 +120,6 @@ way it sets its certificate.")
   (tls13-state nil) ; cl-ssl handshake-state for TLS 1.3 key derivation
   (client-priv nil) ; client X25519 private key (for ECDH)
   (client-pub nil)   ; client X25519 public key
-  (qpack-encoder nil)
-  (qpack-decoder nil)
   ;; Flow control (RFC 9000 sec 4 + 10)
   (max-data 1048576)           ; connection-level send limit
   (max-stream-data 1048576)    ; per-stream send limit
@@ -274,7 +272,7 @@ way it sets its certificate.")
                         ; the stream machinery, so the protocol decision has to
                         ; live on the connection the callbacks run against
   (alpn-protocols '("h3")) ; client: the ALPN offer built into the ClientHello
-  (h3 nil) ; h3-connection when serving HTTP/3 (server 1-RTT)
+  (application-state nil) ; protocol-private state for the negotiated ALPN
   (peer-certificate nil) ; client: the server's verified X.509 certificate
   (server-name nil)       ; client: the name we asked for (SNI, and what the
                           ; server certificate has to be valid for)
@@ -1863,26 +1861,11 @@ streams can complete (others already fired or reset)."
           (funcall callback conn stream-id (quic-stream-recv-buffer stream)))))))
 
 (defun quic-note-stream-progress (conn stream stream-id)
-  "Forward new bytes to the H3 engine: uni streams carry control/QPACK data,
-server-initiated bidi streams carry responses for a client, and on a server a
-client-initiated bidi stream carries a request that may be answerable before its
-body has finished arriving."
-  (let ((h3 (quic-connection-h3 conn)))
-    (when h3
-      (cond
-        ;; server role: client-initiated uni (2) and bidi (0) streams
-        ((eq (quic-connection-role conn) :server)
-         (case (logand stream-id 3)
-           (2 (h3-server-uni-progress h3 stream stream-id))
-           (0 (h3-server-request-progress h3 stream stream-id))))
-        ;; client role: server-initiated uni (3) and bidi (1) streams
-        ((eq (quic-connection-role conn) :client)
-         (case (logand stream-id 3)
-           (3 (h3-server-uni-progress h3 stream stream-id))
-           ;; server-initiated bidi (1) and our own request streams (0),
-           ;; where the response arrives
-           (1 (h3-client-response-progress h3 stream stream-id))
-           (0 (h3-client-response-progress h3 stream stream-id))))))))
+  "Forward new stream bytes to the negotiated application protocol's progress hook."
+  (let ((hook (quic-stream-protocol-progress
+               (quic-connection-negotiated-alpn conn))))
+    (when hook
+      (funcall hook conn stream stream-id))))
 
 (defun quic-stream-recv-within-limits-p (conn stream stream-offset data-len)
   "True when DATA-LEN bytes at STREAM-OFFSET stay inside the receive limits

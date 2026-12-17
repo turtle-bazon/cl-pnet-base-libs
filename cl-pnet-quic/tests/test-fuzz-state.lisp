@@ -71,12 +71,6 @@ a finding can be turned into a regression test without re-running.")
   (handler-case (funcall thunk)
     (quic-frame-error () nil)
     (simple-error () nil)
-    (h3-message-error () nil)
-    (h3-frame-unexpected () nil)
-    (h3-id-error () nil)
-    (h3-settings-error () nil)
-    (capsule-error () nil)
-    (capsule-length-error () nil)
     (error (c)
       (when (fuzz-programmer-error-p c)
         (fuzz-report label (format nil "~A: ~A" (type-of c) c))
@@ -233,7 +227,7 @@ copy of a packet as new data inflates its counters and its flow control."
                       (quic-on-packet-acked conn pn)))))
       (fuzz-connection-invariants conn))))
 
-;;; --- the datagram and capsule parsers ---------------------------------
+;;; --- the datagram parser -----------------------------------------------
 
 (defun fuzz-datagram-frames ()
   "DATAGRAM frames, and what they cost the connection that accepts them."
@@ -244,67 +238,6 @@ copy of a packet as new data inflates its counters and its flow control."
                   (quic-process-frames
                    conn (quic-cat (encode-varint +quic-frame-datagram+)
                                   (fuzz-bytes (fuzz-rand 30))))))
-      (fuzz-connection-invariants conn)))
-  (dotimes (k *fuzz-iterations*)
-    (fuzz-run "h3-datagram-frame" (lambda () (h3-parse-datagram-frame (fuzz-bytes (fuzz-rand 24)))))))
-
-(defun fuzz-capsule-bodies ()
-  "Capsule bodies, checking that the parser accounts for every byte.
-
-A capsule parser that loses a byte, or invents one, is wrong in a way no
-round-trip test catches: the body still parses, just wrongly. So the check is
-arithmetic - bytes read, plus bytes held, cannot exceed bytes in."
-  (dotimes (k *fuzz-iterations*)
-    (let ((parser (make-capsule-parser))
-          (body (fuzz-bytes (fuzz-rand 40)))
-          (read 0))
-      ;; A random body will claim lengths no one could hold, and refusing those
-      ;; is the parser working. What must not happen is a claim it accepts and
-      ;; then cannot account for.
-      (handler-case
-          (dolist (capsule (capsule-parser-push parser body))
-            (incf read (+ 2 (length (cdr capsule)))))
-        (capsule-length-error (c) (declare (ignore c)))
-        (capsule-error (c) (declare (ignore c))))
-      (fuzz-run "capsule-bookkeeping"
-                (lambda ()
-                  (when (> (+ read (length (capsule-parser-buffer parser)))
-                           (length body))
-                    (fuzz-report "capsule-invented-bytes"
-                                 (format nil "read ~A bytes of a ~A-byte body"
-                                         (+ read (length (capsule-parser-buffer parser)))
-                                         (length body)))))))))
-
-;;; --- the client response state machine --------------------------------
-
-(defun fuzz-response-frames ()
-  "A response built from random frames arriving in random chunks.
-The interesting inputs are a HEADERS section that arrives twice, a DATA frame
-that repeats, and a length that lies about what follows."
-  (dotimes (k *fuzz-iterations*)
-    ;; LET*, not LET: a plain LET evaluates every init form in the outer scope, so
-    ;; the H3 connection built from CONN would be referencing a variable that is
-    ;; not bound yet. That is a compile-time error in the harness rather than
-    ;; anything the code under test does.
-    (let* ((conn (make-quic-connection :role :client))
-           (h3 (make-h3-connection :quic-conn conn :datagrams t))
-           (sid 0))
-      (setf (quic-connection-h3 conn) h3)
-      (setf (gethash sid (h3-connection-client-responses h3))
-            (list :status nil :headers nil :pos 0
-                  :body (make-array 0 :element-type '(unsigned-byte 8)
-                                    :adjustable t :fill-pointer 0)))
-      (fuzz-run "response-frames"
-                (lambda ()
-                  (let* ((stream (quic-get-stream conn sid))
-                         (bytes (fuzz-bytes (fuzz-rand 30)))
-                         (avail (length bytes)))
-                    (setf *fuzz-report-input* bytes)
-                    (if stream
-                        (h3-client-response-progress h3 stream sid)
-                        (h3-decode-response-frames
-                         h3 sid (gethash sid (h3-connection-client-responses h3))
-                         bytes 0 avail)))))
       (fuzz-connection-invariants conn))))
 
 ;;; --- driver ------------------------------------------------------------
@@ -315,9 +248,7 @@ that repeats, and a length that lies about what follows."
   (dolist (phase (list #'fuzz-reassembly-round
                        #'fuzz-frames-in-every-state
                        #'fuzz-packet-number-spam
-                       #'fuzz-datagram-frames
-                       #'fuzz-capsule-bodies
-                       #'fuzz-response-frames))
+                       #'fuzz-datagram-frames))
     (funcall phase))
   (format t "FUZZ ==== ~A checks, total programmer errors: ~D ====~%"
           *fuzz-checks* (length *fuzz-bugs*))

@@ -20,9 +20,7 @@ export CL_PNET_ROOT CL_PNET_TEST_CERTS
 
 .PHONY: test test-certs clean-cache clean test-pnet-libev test-pnet-puma test-pnet-libuv \
         test-pnet-tls test-pnet-tls-libuv-ssl-ffi test-quic-core test-quic-extra \
-        test-datagram test-h3-datagram test-capsule test-h3-capsule test-h3-integration \
-        test-fuzz test-fuzz-parsers test-external-compliance interop-aioquic interop-chromium \
-        check-no-leaks
+        test-datagram test-fuzz test-fuzz-parsers check-no-leaks
 
 # Discover systems from the repo tree with ASDF; do not use Quicklisp local
 # projects here, which would generate a system-index.txt cache in the repo.
@@ -39,8 +37,7 @@ test-certs:
 	sh tests/make-test-certs.sh
 
 test: clean-cache test-pnet-libev test-pnet-tls test-quic-core test-quic-extra \
-      test-datagram test-h3-datagram test-capsule test-h3-capsule test-h3-integration \
-      test-fuzz test-fuzz-parsers test-pnet-puma test-pnet-libuv check-no-leaks
+      test-datagram test-fuzz test-fuzz-parsers test-pnet-puma test-pnet-libuv check-no-leaks
 
 # cl-pnet facade contract on every backend. Backend internals (libev/puma) are
 # loaded only for their own backend.
@@ -91,28 +88,11 @@ test-quic-extra: clean-cache test-certs
 	$(LISP) $(LISP_BUILD_FLAGS) --non-interactive --load $(QUICKLISP_SETUP) --load cl-pnet-quic/tests/test-0rtt.lisp
 	$(LISP) $(LISP_BUILD_FLAGS) --non-interactive --load $(QUICKLISP_SETUP) --load cl-pnet-quic/tests/test-key-update.lisp
 	$(LISP) $(LISP_BUILD_FLAGS) --non-interactive --load $(QUICKLISP_SETUP) --load cl-pnet-quic/tests/test-mtls.lisp
-	$(LISP) $(LISP_BUILD_FLAGS) --non-interactive --load $(QUICKLISP_SETUP) --load cl-pnet-quic/tests/test-cancel.lisp
 	$(LISP) $(LISP_BUILD_FLAGS) --non-interactive --load $(QUICKLISP_SETUP) --load cl-pnet-quic/tests/test-smoke.lisp
 
 test-datagram: clean-cache test-certs
 	$(LISP) $(LISP_BUILD_FLAGS) --non-interactive --load $(QUICKLISP_SETUP) \
 	  --load cl-pnet-quic/tests/test-datagram.lisp
-
-test-h3-datagram: clean-cache test-certs
-	$(LISP) $(LISP_BUILD_FLAGS) --non-interactive --load $(QUICKLISP_SETUP) \
-	  --load cl-pnet-quic/tests/test-h3-datagram.lisp
-
-test-capsule: clean-cache
-	$(LISP) $(LISP_BUILD_FLAGS) --non-interactive --load $(QUICKLISP_SETUP) \
-	  --load cl-pnet-quic/tests/test-capsule.lisp
-
-test-h3-capsule: clean-cache test-certs
-	$(LISP) $(LISP_BUILD_FLAGS) --non-interactive --load $(QUICKLISP_SETUP) \
-	  --load cl-pnet-quic/tests/test-h3-capsule.lisp
-
-test-h3-integration: clean-cache test-certs
-	$(LISP) $(LISP_BUILD_FLAGS) --non-interactive --load $(QUICKLISP_SETUP) \
-	  --load cl-pnet/tests/test-h3-integration.lisp
 
 test-fuzz: clean-cache
 	$(LISP) $(LISP_BUILD_FLAGS) --non-interactive --load $(QUICKLISP_SETUP) \
@@ -121,20 +101,6 @@ test-fuzz: clean-cache
 test-fuzz-parsers: clean-cache
 	$(LISP) $(LISP_BUILD_FLAGS) --non-interactive --load $(QUICKLISP_SETUP) \
 	  --load cl-pnet-quic/tests/test-fuzz-parsers.lisp
-
-# Optional: requires external gnutls/ngtcp2 client tools.
-test-external-compliance: clean-cache test-certs
-	$(LISP) $(LISP_BUILD_FLAGS) --non-interactive --load $(QUICKLISP_SETUP) \
-	  --load cl-pnet-quic/tests/test-external-compliance.lisp
-
-# Optional third-party peers; skip cleanly when the peer is missing.
-interop-aioquic: clean-cache test-certs
-	$(LISP) $(LISP_BUILD_FLAGS) --non-interactive --load $(QUICKLISP_SETUP) \
-	  --load cl-pnet-quic/tests/test-interop-aioquic.lisp
-
-interop-chromium: clean-cache test-certs
-	$(LISP) $(LISP_BUILD_FLAGS) --non-interactive --load $(QUICKLISP_SETUP) \
-	  --load cl-pnet-quic/tests/test-interop-chromium.lisp
 
 SUITE_PORTS = 18443 18501 18502 18503
 

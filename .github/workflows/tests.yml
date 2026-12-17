@@ -86,8 +86,7 @@ jobs:
 
       - name: Run QUIC tests
         run: |
-          make test-quic-core test-quic-extra test-datagram test-h3-datagram \
-            test-capsule test-h3-capsule test-h3-integration \
+          make test-quic-core test-quic-extra test-datagram \
             test-fuzz test-fuzz-parsers
 
       - name: Check for leaked processes and ports

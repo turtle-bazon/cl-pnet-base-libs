@@ -1,4 +1,4 @@
-;;; QUIC/H3 Test Suite
+;;; QUIC Test Suite
 ;;; Uses SBCL semaphores for reliable async synchronization.
 
 (load (merge-pathnames "../../cl-pnet/tests/pnet-backend.lisp"
@@ -130,20 +130,6 @@ callback, so poll the connection state."
                  (and s16 s20 (= (length s16) 2) (= (length s20) 2))
                  "timeout"))))))
 
-(defun suite-check-h3-request (conn server-conn)
-  "An HTTP/3 request on stream 24, which is unused because stream 4 is
-half-closed-local from the small-stream test."
-  (when (member (cl-pnet-quic::quic-connection-state conn) '(:1rtt :confirmed))
-    (multiple-value-bind (sem cell cb) (make-signaling-callback)
-      (setf (cl-pnet-quic::quic-connection-stream-complete-callback server-conn) cb)
-      (let ((h3 (cl-pnet-quic:make-h3-connection :quic-conn conn)))
-        (cl-pnet-quic:h3-send-request h3 24 "GET" "/test"
-                                (list (cons "host" "localhost"))))
-      (let ((got (and (wait-for-signal sem 5) (car cell))))
-        (check 'h3-request-sent
-               (and got (> (length got) 0))
-               (format nil "got ~A bytes" (if got (length got) 0)))))))
-
 (defun suite-start-server ()
   "Point the server at the repository certificate, start it on 44399, and get
 the event loop running on its own thread."
@@ -180,15 +166,16 @@ received client packets. Same evidence the external suite reads off its
 connection, so the internal run proves as much about the wire as the interop
 run does."
   (when server-conn
-    (let ((sent (length (cl-pnet-quic::quic-connection-sent-packets server-conn)))
+    (let ((in-flight (length (cl-pnet-quic::quic-connection-sent-packets server-conn)))
+          (acked-pn (cl-pnet-quic::quic-connection-largest-acked-pn server-conn))
           (recvd (cl-pnet-quic::quic-connection-largest-recv-pn server-conn)))
-      (check 'packets-sent (> sent 0)
-             (format nil "sent-packets=~A" sent))
+      (check 'packets-sent (or (> in-flight 0) (>= acked-pn 0))
+             (format nil "sent-in-flight=~A largest-acked-pn=~A" in-flight acked-pn))
       (check 'client-packets-received (>= recvd 0)
              (format nil "largest-recv-pn=~A" recvd)))))
 
 (defun suite-run-network-tests ()
-  "The live-connection checks: handshake, streams, then HTTP/3."
+  "The live-connection checks: handshake and streams."
   (format t "Connecting client...~%")
   (force-output)
   (let ((conn (cl-pnet-quic:quic-client-connect "127.0.0.1" 44399 :server-name "localhost")))
@@ -205,7 +192,6 @@ run does."
       (suite-check-version conn server-conn)
       (suite-check-small-streams conn server-conn)
       (suite-check-multiple-streams conn server-conn)
-      (suite-check-h3-request conn server-conn)
       (suite-check-wire-traffic server-conn))
     (handler-case (cl-pnet-quic:quic-server-stop)
       (serious-condition (c) (format t "  Server stop error: ~A~%" c)))))
@@ -222,7 +208,7 @@ run does."
 
 (defun run-tests ()
   (setf *pass* 0 *fail* 0)
-  (format t "~%=== QUIC/H3 Test Suite ===~%~%")
+  (format t "~%=== QUIC Test Suite ===~%~%")
   (force-output)
   (handler-case
       (progn

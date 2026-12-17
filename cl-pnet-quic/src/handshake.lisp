@@ -43,15 +43,20 @@ packets under common path MTUs).")
    :active-connection-id-limit *quic-active-connection-id-limit*
    :max-datagram-frame-size *quic-max-datagram-frame-size*))
 
+(defun quic-tp-emit-bytes (out bytes)
+  "Push all BYTES onto OUT."
+  (dotimes (i (length bytes))
+    (vector-push-extend (aref bytes i) out)))
+
 (defun quic-tp-put (out id value)
   "Append one transport parameter triple to OUT: varint id, varint length, value.
 A value that is not already octets is a number and goes on the wire as a varint."
   (let ((val-bytes (if (typep value '(vector (unsigned-byte 8)))
                       value
                       (encode-varint value))))
-    (qpack-emit-bytes out (encode-varint id))
-    (qpack-emit-bytes out (encode-varint (length val-bytes)))
-    (qpack-emit-bytes out val-bytes)))
+    (quic-tp-emit-bytes out (encode-varint id))
+    (quic-tp-emit-bytes out (encode-varint (length val-bytes)))
+    (quic-tp-emit-bytes out val-bytes)))
 
 (defun encode-transport-params (params &key orig-dcid reset-token initial-source-cid retry-scid preferred-address)
   "Encode QUIC transport parameters (RFC 9000 §18) as varint id + varint len + value.

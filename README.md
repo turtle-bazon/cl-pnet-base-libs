@@ -59,10 +59,11 @@ make test-quic-core
 make test-quic-extra
 ```
 
-Other targets: `test-datagram`, `test-h3-datagram`, `test-capsule`,
-`test-h3-capsule`, `test-h3-integration`, `test-fuzz`, `test-fuzz-parsers`,
-and optional peer tests `interop-aioquic`, `interop-chromium`,
-`test-external-compliance`.
+Other targets: `test-datagram`, `test-fuzz`, `test-fuzz-parsers`.
+
+HTTP/3 (including QPACK, HTTP/3 datagrams, capsules, and the H3 client/server
+API) lives in the separate `cl-pnet-http3` system and is not part of
+`cl-pnet-quic`.
 
 ## License
 
