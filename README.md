@@ -1,9 +1,11 @@
 # cl-pnet-base-libs
 
-A Common Lisp networking library built around an event loop. It provides
-asynchronous TCP and UDP networking, timers, signals, file-descriptor watches,
-async file I/O, TLS, and QUIC, all running on a single event loop with a choice
-of libev, libuv, or puma backends.
+`cl-pnet-base-libs` is a general-purpose library for non-blocking, event-driven
+programming in Common Lisp. Its goal is to make asynchronous I/O and networking
+feel natural in Lisp: callbacks drive TCP and UDP sockets, files, timers,
+signals, and descriptor watches, with TLS and QUIC built on the same event loop.
+The underlying loop can be libev, libuv, or puma without changing how user code
+is written.
 
 ## Systems
 
