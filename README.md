@@ -79,11 +79,12 @@ The same `pushnew` works before a standalone ASDF load:
 Each backend must use a separate SBCL process and a clean ASDF fasl cache; the
 cache path is not keyed by features.
 
-Tests select the backend with `PNET_BACKEND=puma|libev|libuv` (default `puma`)
-and the TLS backend with `SSL_BACKEND=lisp|ffi`, for example:
+The `test-pnet-libev`, `test-pnet-puma`, and `test-pnet-libuv` targets select
+their backend directly. Other protocol tests read `PNET_BACKEND=puma|libev|libuv`
+(default `puma`) and the TLS backend from `SSL_BACKEND=lisp|ffi`, for example:
 
 ```sh
-PNET_BACKEND=libev make test-pnet-libev
+PNET_BACKEND=libev make test-quic-core
 ```
 
 ## Example
