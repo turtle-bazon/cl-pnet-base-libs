@@ -24,10 +24,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install system dependencies
+      - name: Install system dependencies and SBCL 2.6.7
         run: |
           sudo apt-get update
-          sudo apt-get install -y sbcl libev4 libev-dev libuv1 libuv1-dev openssl
+          sudo apt-get install -y libev4 libev-dev libuv1 libuv1-dev openssl bzip2
+          curl -fsSL https://downloads.sourceforge.net/project/sbcl/sbcl/2.6.7/sbcl-2.6.7-x86-64-linux-binary.tar.bz2 -o "$RUNNER_TEMP/sbcl.tar.bz2"
+          tar -xjf "$RUNNER_TEMP/sbcl.tar.bz2" -C "$RUNNER_TEMP"
+          sudo "$RUNNER_TEMP/sbcl-2.6.7-x86-64-linux/install.sh"
+          sbcl --version
 
       - name: Install Quicklisp and bazon-public dist
         run: |
@@ -58,10 +62,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install system dependencies
+      - name: Install system dependencies and SBCL 2.6.7
         run: |
           sudo apt-get update
-          sudo apt-get install -y sbcl libev4 libev-dev libuv1 libuv1-dev openssl
+          sudo apt-get install -y libev4 libev-dev libuv1 libuv1-dev openssl bzip2
+          curl -fsSL https://downloads.sourceforge.net/project/sbcl/sbcl/2.6.7/sbcl-2.6.7-x86-64-linux-binary.tar.bz2 -o "$RUNNER_TEMP/sbcl.tar.bz2"
+          tar -xjf "$RUNNER_TEMP/sbcl.tar.bz2" -C "$RUNNER_TEMP"
+          sudo "$RUNNER_TEMP/sbcl-2.6.7-x86-64-linux/install.sh"
+          sbcl --version
 
       - name: Install Quicklisp and bazon-public dist
         run: |
