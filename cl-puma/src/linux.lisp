@@ -30,6 +30,12 @@
 (defconstant +puma-epoll-event-size+
   (cffi:foreign-type-size '(:struct puma-epoll-event)))
 
+;;; These offsets are passed as literal numbers to CFFI:MEM-REF below rather
+;;; than through these constants.  On ECL 24.5 the CFFI ECL backend's inline
+;;; %MEM-REF compiler macro with a DEFCONSTANT symbol as the offset expands
+;;; to ffi:c-inline with :cl-index and ECL emits a call to ecl_to_cl_index,
+;;; which its headers do not declare; gcc then rejects the generated C with
+;;; -Werror=implicit-function-declaration.  Literal offsets avoid that path.
 (defconstant +puma-epoll-event-data-offset+ 4
   "Offset of epoll_event's data union, matching the packed kernel struct.")
 
@@ -145,9 +151,9 @@
            (type (integer 0 #.most-positive-fixnum) events))
   "Add FD with TOKEN and cl-puma interest EVENTS to PUMA."
   (cffi:with-foreign-object (event '(:struct puma-epoll-event))
-    (setf (cffi:mem-ref event :uint32 +puma-epoll-event-events-offset+)
+    (setf (cffi:mem-ref event :uint32 0)
           (%puma-interest-mask events)
-          (cffi:mem-ref event :uint64 +puma-epoll-event-data-offset+)
+          (cffi:mem-ref event :uint64 4)
           token)
     (let ((ok (c-epoll-ctl (puma-kernel-handle puma) +epoll-ctl-add+ fd event)))
       (if (zerop ok)
@@ -160,9 +166,9 @@
            (type (integer 0 #.most-positive-fixnum) events))
   "Replace FD's registered interest."
   (cffi:with-foreign-object (event '(:struct puma-epoll-event))
-    (setf (cffi:mem-ref event :uint32 +puma-epoll-event-events-offset+)
+    (setf (cffi:mem-ref event :uint32 0)
           (%puma-interest-mask events)
-          (cffi:mem-ref event :uint64 +puma-epoll-event-data-offset+)
+          (cffi:mem-ref event :uint64 4)
           token)
     (let ((ok (c-epoll-ctl (puma-kernel-handle puma) +epoll-ctl-mod+ fd event)))
       (if (zerop ok)
@@ -194,7 +200,7 @@
   (declare (ignore puma))
   (cffi:mem-ref (%puma-linux-event-ptr puma index)
                 :uint64
-                +puma-epoll-event-data-offset+))
+                4))
 
 (defun puma-event-revents (puma index)
   (declare (type cl-puma:puma puma)
@@ -203,7 +209,7 @@
   (%puma-events-mask
    (cffi:mem-ref (%puma-linux-event-ptr puma index)
                  :uint32
-                 +puma-epoll-event-events-offset+)))
+                 0)))
 
 (defun puma-wake (puma)
   "Wake a polling puma from any thread."
