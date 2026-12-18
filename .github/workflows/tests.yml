@@ -51,11 +51,7 @@ jobs:
       - name: Install Quicklisp and bazon-public dist
         run: |
           curl -fsSL https://beta.quicklisp.org/quicklisp.lisp -o "$RUNNER_TEMP/quicklisp.lisp"
-          # The dist's systems.txt was generated on SBCL and lists SBCL-only
-          # systems (sb-posix, sb-rotate-byte, sb-cpu-features) as dependencies
-          # of ironclad-unsafe/core. Extract the release before quickload so
-          # ASDF reads its real #+sbcl-guarded system definition on CCL/ECL.
-          QL_SETUP='(progn (ql-dist:install-dist "http://packages.bazon.ru/ql/bazon-public.txt" :prompt nil) (ql-dist:ensure-installed (ql-dist:find-release "ironclad-unsafe")))'
+          QL_SETUP='(ql-dist:install-dist "http://packages.bazon.ru/ql/bazon-public.txt" :prompt nil)'
           case "${{ matrix.lisp }}" in
             sbcl)
               sbcl --non-interactive --load "$RUNNER_TEMP/quicklisp.lisp" \
@@ -141,11 +137,7 @@ jobs:
       - name: Install Quicklisp and bazon-public dist
         run: |
           curl -fsSL https://beta.quicklisp.org/quicklisp.lisp -o "$RUNNER_TEMP/quicklisp.lisp"
-          # The dist's systems.txt was generated on SBCL and lists SBCL-only
-          # systems (sb-posix, sb-rotate-byte, sb-cpu-features) as dependencies
-          # of ironclad-unsafe/core. Extract the release before quickload so
-          # ASDF reads its real #+sbcl-guarded system definition on CCL/ECL.
-          QL_SETUP='(progn (ql-dist:install-dist "http://packages.bazon.ru/ql/bazon-public.txt" :prompt nil) (ql-dist:ensure-installed (ql-dist:find-release "ironclad-unsafe")))'
+          QL_SETUP='(ql-dist:install-dist "http://packages.bazon.ru/ql/bazon-public.txt" :prompt nil)'
           case "${{ matrix.lisp }}" in
             sbcl)
               sbcl --non-interactive --load "$RUNNER_TEMP/quicklisp.lisp" \
