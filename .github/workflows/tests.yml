@@ -51,25 +51,30 @@ jobs:
       - name: Install Quicklisp and bazon-public dist
         run: |
           curl -fsSL https://beta.quicklisp.org/quicklisp.lisp -o "$RUNNER_TEMP/quicklisp.lisp"
+          # The dist's systems.txt was generated on SBCL and lists SBCL-only
+          # systems (sb-posix, sb-rotate-byte, sb-cpu-features) as dependencies
+          # of ironclad-unsafe/core. Extract the release before quickload so
+          # ASDF reads its real #+sbcl-guarded system definition on CCL/ECL.
+          QL_SETUP='(progn (ql-dist:install-dist "http://packages.bazon.ru/ql/bazon-public.txt" :prompt nil) (ql-dist:ensure-installed (ql-dist:find-release "ironclad-unsafe")))'
           case "${{ matrix.lisp }}" in
             sbcl)
               sbcl --non-interactive --load "$RUNNER_TEMP/quicklisp.lisp" \
                 --eval '(quicklisp-quickstart:install)'
               sbcl --non-interactive --load "$HOME/quicklisp/setup.lisp" \
-                --eval '(ql-dist:install-dist "http://packages.bazon.ru/ql/bazon-public.txt" :prompt nil)'
+                --eval "$QL_SETUP"
               ;;
             ccl)
               "$LISP_BIN" -n --batch --load "$RUNNER_TEMP/quicklisp.lisp" \
                 --eval '(quicklisp-quickstart:install)' --eval '(ccl:quit)'
               "$LISP_BIN" -n --batch --load "$HOME/quicklisp/setup.lisp" \
-                --eval '(ql-dist:install-dist "http://packages.bazon.ru/ql/bazon-public.txt" :prompt nil)' \
+                --eval "$QL_SETUP" \
                 --eval '(ccl:quit)'
               ;;
             ecl)
               ecl --norc --load "$RUNNER_TEMP/quicklisp.lisp" \
                 --eval '(quicklisp-quickstart:install)' --eval '(ext:quit 0)'
               ecl --norc --load "$HOME/quicklisp/setup.lisp" \
-                --eval '(ql-dist:install-dist "http://packages.bazon.ru/ql/bazon-public.txt" :prompt nil)' \
+                --eval "$QL_SETUP" \
                 --eval '(ext:quit 0)'
               ;;
           esac
@@ -136,25 +141,30 @@ jobs:
       - name: Install Quicklisp and bazon-public dist
         run: |
           curl -fsSL https://beta.quicklisp.org/quicklisp.lisp -o "$RUNNER_TEMP/quicklisp.lisp"
+          # The dist's systems.txt was generated on SBCL and lists SBCL-only
+          # systems (sb-posix, sb-rotate-byte, sb-cpu-features) as dependencies
+          # of ironclad-unsafe/core. Extract the release before quickload so
+          # ASDF reads its real #+sbcl-guarded system definition on CCL/ECL.
+          QL_SETUP='(progn (ql-dist:install-dist "http://packages.bazon.ru/ql/bazon-public.txt" :prompt nil) (ql-dist:ensure-installed (ql-dist:find-release "ironclad-unsafe")))'
           case "${{ matrix.lisp }}" in
             sbcl)
               sbcl --non-interactive --load "$RUNNER_TEMP/quicklisp.lisp" \
                 --eval '(quicklisp-quickstart:install)'
               sbcl --non-interactive --load "$HOME/quicklisp/setup.lisp" \
-                --eval '(ql-dist:install-dist "http://packages.bazon.ru/ql/bazon-public.txt" :prompt nil)'
+                --eval "$QL_SETUP"
               ;;
             ccl)
               "$LISP_BIN" -n --batch --load "$RUNNER_TEMP/quicklisp.lisp" \
                 --eval '(quicklisp-quickstart:install)' --eval '(ccl:quit)'
               "$LISP_BIN" -n --batch --load "$HOME/quicklisp/setup.lisp" \
-                --eval '(ql-dist:install-dist "http://packages.bazon.ru/ql/bazon-public.txt" :prompt nil)' \
+                --eval "$QL_SETUP" \
                 --eval '(ccl:quit)'
               ;;
             ecl)
               ecl --norc --load "$RUNNER_TEMP/quicklisp.lisp" \
                 --eval '(quicklisp-quickstart:install)' --eval '(ext:quit 0)'
               ecl --norc --load "$HOME/quicklisp/setup.lisp" \
-                --eval '(ql-dist:install-dist "http://packages.bazon.ru/ql/bazon-public.txt" :prompt nil)' \
+                --eval "$QL_SETUP" \
                 --eval '(ext:quit 0)'
               ;;
           esac
