@@ -152,3 +152,76 @@ read-only interest."
       (cl-pnet:close-listener listener)
       (cl-pnet:drain-close-callbacks))))
 
+(test a-read-callback-can-replace-its-connection
+  "Closing a connection from its EOF callback and opening another keeps the new one.
+
+The EOF read callback can close its own connection, freeing the descriptor,
+and open its replacement before returning to dispatch. The descriptor number
+is reused. Dispatch then handled the old event's HUP by closing the handle
+now registered for that number, silently killing the replacement, whose
+connect callback never ran. Retry code does exactly this replacement."
+  (let ((drop-listener
+          (cl-pnet:make-tcp-listener
+           "127.0.0.1" 0
+           :on-accept (lambda (conn) (cl-pnet:close-connection conn))))
+        (echo-listener
+          (cl-pnet:make-tcp-listener
+           "127.0.0.1" 0
+           :read-cb (lambda (conn data)
+                      (when data (cl-pnet:send-data conn data)))))
+        (old nil)
+        (new nil)
+        (received nil)
+        (eof-seen nil)
+        (timed-out nil)
+        (timer nil))
+    (unwind-protect
+         (progn
+           (setf old
+                 (cl-pnet:make-tcp-connection
+                  "127.0.0.1" (cl-pnet:listener-bound-port drop-listener)
+                  :on-connect
+                  (lambda (conn)
+                    (setf old conn)
+                    ;; An unread request left behind when the server closes is
+                    ;; what makes the close an RST, so the client's event also
+                    ;; reports HUP.  That is what a retrying proxy sends.
+                    (cl-pnet:send-data conn #(1 2 3 4))
+                    (setf timer
+                          (cl-pnet:timer-start
+                           2.0 0
+                           (lambda ()
+                             (setf timed-out t)
+                             (cl-pnet:event-loop-stop)))))
+                  :read-cb
+                  (lambda (data)
+                    (when (and (null data) (not eof-seen))
+                      (setf eof-seen t)
+                      (cl-pnet:close-connection old)
+                      (setf new
+                            (cl-pnet:make-tcp-connection
+                             "127.0.0.1"
+                             (cl-pnet:listener-bound-port echo-listener)
+                             :on-connect
+                             (lambda (conn)
+                               (cl-pnet:send-data conn #(111 107)))
+                             :read-cb
+                             (lambda (reply)
+                               (when reply
+                                 (setf received (copy-seq reply))
+                                 (cl-pnet:event-loop-stop)))))))))
+           (cl-pnet:event-loop-run)
+           (is (eq t eof-seen) "the first connection never saw its end of file")
+           (is (not timed-out)
+               "the replacement connection did not answer before the deadline")
+           (is (equalp received #(111 107))
+               "the replacement connection received ~S" received)
+           (is (and new (not (cl-pnet:connection-closed new)))
+               "the replacement connection was closed under it"))
+      (when timer (cl-pnet:timer-stop timer))
+      (when old (cl-pnet:close-connection old))
+      (when new (cl-pnet:close-connection new))
+      (cl-pnet:close-listener drop-listener)
+      (cl-pnet:close-listener echo-listener)
+      (cl-pnet:drain-close-callbacks))))
+

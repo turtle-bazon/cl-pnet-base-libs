@@ -588,6 +588,17 @@ connection state."
 
 (defvar *puma-current-connection* nil)
 
+(defun %puma-fd-owner-p (fd conn handle)
+  "True while FD still belongs to CONN and HANDLE.
+
+A callback can close its connection and open another, leaving the kernel to
+hand the freed descriptor number to the new socket before the callback
+returns.  Work a dispatch still has queued for the old event must not touch
+the descriptor's new owner."
+  (and conn handle
+       (eq (cht-gethash fd *fd->conn*) conn)
+       (eq (cht-gethash fd *fd->handle*) handle)))
+
 (defun %puma-fd-of-connection (connection)
   (let ((handle (connection-handle connection)))
     (when (puma-connection-handle-p handle)
@@ -699,6 +710,7 @@ registered with no interest, which is a leaked descriptor at best and a
 spin on its hangup at worst.  Returns T when it closed the handle."
   (let ((conn (cht-gethash fd *fd->conn*)))
     (when (and conn
+               (%puma-fd-owner-p fd conn handle)
                (connection-close-pending conn)
                (null (puma-connection-handle-write-queue handle)))
       (setf (connection-close-pending conn) nil)
@@ -789,6 +801,10 @@ spin on its hangup at worst.  Returns T when it closed the handle."
                  (unless rest
                    (setf (puma-connection-handle-write-queue-tail handle) nil))
                  (when on-write (funcall on-write len))
+                 ;; ON-WRITE can close this connection or replace it on the
+                 ;; same descriptor; the rest of the flush belongs to neither.
+                 (unless (%puma-fd-owner-p fd conn handle)
+                   (return-from try-flush-puma-write-queue))
                  (unless (puma-connection-handle-write-queue handle)
                    (puma-read-interest-only fd handle)
                    (when (and conn (connection-close-pending conn))
@@ -1710,14 +1726,17 @@ the interest therefore does not retire the descriptor: the next wait
 returns the same event, the loop reads EOF again, and one core per worker
 is pinned on a socket that can never carry anything.  Flush once so bytes
 still queued report their ON-ERROR, then close the handle."
-  (when (and (puma-connection-handle-p handle)
-             (puma-connection-handle-write-queue handle))
-    (try-flush-puma-write-queue fd))
-  (let ((h (cht-gethash fd *fd->handle*)))
-    (when (puma-connection-handle-p h)
+  (when (%puma-fd-owner-p fd conn handle)
+    (when (and (puma-connection-handle-p handle)
+               (puma-connection-handle-write-queue handle))
+      (try-flush-puma-write-queue fd))
+    ;; Flushing runs write callbacks, which can close this connection and
+    ;; let another take its descriptor before we get back here.
+    (when (and (puma-connection-handle-p handle)
+               (%puma-fd-owner-p fd conn handle))
       (setf (connection-closed conn) t
             (connection-close-pending conn) nil)
-      (%puma-close-handle h))))
+      (%puma-close-handle handle))))
 
 (defun %puma-dispatch-event (fd revents)
   (declare (type fixnum fd revents))
@@ -1781,9 +1800,11 @@ still queued report their ON-ERROR, then close the handle."
                                   (logtest revents cl-puma:+puma-hangup+))
                           (%puma-notify-read conn handle))
                         (when (logtest revents cl-puma:+puma-writable+)
-                          (try-flush-puma-write-queue fd))
+                          (when (%puma-fd-owner-p fd conn handle)
+                            (try-flush-puma-write-queue fd)))
                         (when (logtest revents cl-puma:+puma-hangup+)
-                          (%puma-close-hung-up fd conn handle))))))))
+                          (when (%puma-fd-owner-p fd conn handle)
+                            (%puma-close-hung-up fd conn handle)))))))))
            (t nil))))
       (t
        (ignore-errors (cl-puma:puma-remove-socket (ensure-puma) fd))))))
