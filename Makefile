@@ -1,5 +1,9 @@
 LISP ?= sbcl
 QUICKLISP_SETUP ?= $(HOME)/quicklisp/setup.lisp
+# Disable Quicklisp's local-projects searcher: tests resolve systems from the
+# checkout and dists, and ECL on Windows returns NIL for file-write-date on a
+# directory, which breaks the local-projects index freshness check.
+QL_INIT = --load "$(QUICKLISP_SETUP)" --eval '(setf ql:*local-project-directories* nil)'
 SBCL_DYNAMIC_SPACE ?= 4096
 # Use the shell so a Lisp path containing spaces (the Windows SBCL MSI
 # unpacks under "Steel Bank Common Lisp") is not split by make's notdir.
@@ -78,7 +82,7 @@ test: clean-cache $(BACKEND_TESTS) test-pnet-tls test-quic-core test-quic-extra 
 # a clean fasl cache even when several are prerequisites of `make test`.
 test-pnet-libev:
 	rm -rf "$(FASL_CACHE)"
-	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) --load "$(QUICKLISP_SETUP)" \
+	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) $(QL_INIT) \
 	  --eval '(pushnew :pnet-backend-libev *features*)' \
 	  $(ASDF_TREE) \
 	  --eval '(ql:quickload (list :cl-pnet :fiveam :bordeaux-threads))' \
@@ -89,7 +93,7 @@ test-pnet-libev:
 
 test-pnet-puma:
 	rm -rf "$(FASL_CACHE)"
-	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) --load "$(QUICKLISP_SETUP)" \
+	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) $(QL_INIT) \
 	  --eval '(pushnew :pnet-backend-puma *features*)' \
 	  $(ASDF_TREE) \
 	  --eval '(ql:quickload (list :cl-pnet :fiveam :bordeaux-threads))' \
@@ -101,7 +105,7 @@ test-pnet-puma:
 
 test-pnet-libuv:
 	rm -rf "$(FASL_CACHE)"
-	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) --load "$(QUICKLISP_SETUP)" \
+	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) $(QL_INIT) \
 	  --eval '(pushnew :pnet-backend-libuv *features*)' \
 	  $(ASDF_TREE) \
 	  --eval '(ql:quickload (list :cl-pnet :fiveam :bordeaux-threads))' \
@@ -111,35 +115,35 @@ test-pnet-libuv:
 
 test-pnet-tls: test-certs
 	rm -rf "$(FASL_CACHE)"
-	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) --load "$(QUICKLISP_SETUP)" \
+	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) $(QL_INIT) \
 	  --load cl-pnet/tests/test-pnet-tls.lisp
 
 test-pnet-tls-libuv-ssl-ffi: test-certs
 	rm -rf "$(FASL_CACHE)"
 	PNET_BACKEND=libuv SSL_BACKEND=ffi "$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) \
-	  --load "$(QUICKLISP_SETUP)" --load cl-pnet/tests/test-pnet-tls.lisp
+	  $(QL_INIT) --load cl-pnet/tests/test-pnet-tls.lisp
 
 test-quic-core: clean-cache test-certs
-	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) --load "$(QUICKLISP_SETUP)" \
+	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) $(QL_INIT) \
 	  --load cl-pnet-quic/tests/test-suite.lisp
 
 test-quic-extra: clean-cache test-certs
-	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) --load "$(QUICKLISP_SETUP)" --load cl-pnet-quic/tests/test-interop.lisp
-	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) --load "$(QUICKLISP_SETUP)" --load cl-pnet-quic/tests/test-0rtt.lisp
-	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) --load "$(QUICKLISP_SETUP)" --load cl-pnet-quic/tests/test-key-update.lisp
-	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) --load "$(QUICKLISP_SETUP)" --load cl-pnet-quic/tests/test-mtls.lisp
-	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) --load "$(QUICKLISP_SETUP)" --load cl-pnet-quic/tests/test-smoke.lisp
+	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) $(QL_INIT) --load cl-pnet-quic/tests/test-interop.lisp
+	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) $(QL_INIT) --load cl-pnet-quic/tests/test-0rtt.lisp
+	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) $(QL_INIT) --load cl-pnet-quic/tests/test-key-update.lisp
+	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) $(QL_INIT) --load cl-pnet-quic/tests/test-mtls.lisp
+	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) $(QL_INIT) --load cl-pnet-quic/tests/test-smoke.lisp
 
 test-datagram: clean-cache test-certs
-	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) --load "$(QUICKLISP_SETUP)" \
+	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) $(QL_INIT) \
 	  --load cl-pnet-quic/tests/test-datagram.lisp
 
 test-fuzz: clean-cache
-	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) --load "$(QUICKLISP_SETUP)" \
+	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) $(QL_INIT) \
 	  --load cl-pnet-quic/tests/test-fuzz-state.lisp
 
 test-fuzz-parsers: clean-cache
-	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) --load "$(QUICKLISP_SETUP)" \
+	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) $(QL_INIT) \
 	  --load cl-pnet-quic/tests/test-fuzz-parsers.lisp
 
 SUITE_PORTS = 18443 18501 18502 18503
@@ -161,7 +165,7 @@ check-no-leaks:
 	  exit 1; \
 	fi; \
 	echo "PASS: no leftover Lisp process"; \
-	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) --load "$(QUICKLISP_SETUP)" \
+	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) $(QL_INIT) \
 	  --load cl-pnet/tests/check-no-leaks.lisp -- $(SUITE_PORTS)
 else
 check-no-leaks:
@@ -173,6 +177,6 @@ check-no-leaks:
 	  exit 1; \
 	fi; \
 	echo "PASS: no leftover Lisp process"; \
-	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) --load "$(QUICKLISP_SETUP)" \
+	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) $(QL_INIT) \
 	  --load cl-pnet/tests/check-no-leaks.lisp -- $(SUITE_PORTS)
 endif
