@@ -6,8 +6,8 @@
 ;;; handshake timeout staying ready. If this passes, users can build on the
 ;;; layer; pesekey's own servers are not involved at any point.
 ;;;
-;;; The backend is chosen by whoever runs this, not pinned here. A bare run
-;;; still gets libev.
+;;; The backend is chosen by PNET_BACKEND through pnet-backend.lisp, not pinned
+;;; here. A bare run gets puma.
 (load (merge-pathnames "pnet-backend.lisp"
                        (make-pathname :name nil :type nil :defaults *load-truename*)))
 

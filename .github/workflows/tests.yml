@@ -79,8 +79,20 @@ jobs:
               ;;
           esac
 
-      - name: Run tests
-        run: make test LISP="$LISP_BIN"
+      - name: Run backend tests
+        run: |
+          set -eu
+          for backend in puma libev libuv; do
+            echo "::group::PNET_BACKEND=$backend"
+            make "test-pnet-$backend" LISP="$LISP_BIN"
+            echo "::endgroup::"
+          done
+
+      - name: Run protocol tests
+        run: |
+          echo "::group::protocol tests"
+          make test-protocol LISP="$LISP_BIN"
+          echo "::endgroup::"
 
   macos:
     name: macOS (${{ matrix.lisp }})
@@ -142,8 +154,20 @@ jobs:
               ;;
           esac
 
-      - name: Run tests
-        run: make test LISP="$LISP_BIN"
+      - name: Run backend tests
+        run: |
+          set -eu
+          for backend in puma libev libuv; do
+            echo "::group::PNET_BACKEND=$backend"
+            make "test-pnet-$backend" LISP="$LISP_BIN"
+            echo "::endgroup::"
+          done
+
+      - name: Run protocol tests
+        run: |
+          echo "::group::protocol tests"
+          make test-protocol LISP="$LISP_BIN"
+          echo "::endgroup::"
 
   windows:
     name: Windows (${{ matrix.lisp }})
@@ -282,14 +306,29 @@ jobs:
               ;;
           esac
 
-      - name: Run tests
+      - name: Run backend tests
         shell: msys2 {0}
         run: |
           set -eux
           WIN_ROOT="$(cygpath -m "$PWD")"
-          make test LISP="$LISP_BIN" \
+          for backend in puma libuv; do
+            echo "::group::PNET_BACKEND=$backend"
+            make "test-pnet-$backend" LISP="$LISP_BIN" \
+              CL_PNET_ROOT="$WIN_ROOT" \
+              BUILD_DIR="$WIN_ROOT/build"
+            echo "::endgroup::"
+          done
+
+      - name: Run protocol tests
+        shell: msys2 {0}
+        run: |
+          set -eux
+          WIN_ROOT="$(cygpath -m "$PWD")"
+          echo "::group::protocol tests"
+          make test-protocol LISP="$LISP_BIN" \
             CL_PNET_ROOT="$WIN_ROOT" \
             BUILD_DIR="$WIN_ROOT/build"
+          echo "::endgroup::"
 
   freebsd:
     name: FreeBSD (${{ matrix.lisp }})
@@ -348,4 +387,12 @@ jobs:
                   --eval '(ext:quit 0)'
                 ;;
             esac
-            PNET_BACKEND=puma SSL_BACKEND=lisp gmake test LISP="$LISP_BIN"
+            for backend in puma libev libuv; do
+              echo "::group::PNET_BACKEND=$backend"
+              PNET_BACKEND="$backend" SSL_BACKEND=lisp \
+                gmake "test-pnet-$backend" LISP="$LISP_BIN"
+              echo "::endgroup::"
+            done
+            echo "::group::protocol tests"
+            PNET_BACKEND=puma SSL_BACKEND=lisp gmake test-protocol LISP="$LISP_BIN"
+            echo "::endgroup::"

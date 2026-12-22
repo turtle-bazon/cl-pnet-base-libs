@@ -76,12 +76,19 @@ The same `pushnew` works before a standalone ASDF load:
 (asdf:load-system "cl-pnet")
 ```
 
-Each backend must use a separate Lisp process and a clean ASDF fasl cache; the
-cache path is not keyed by features.
+Each backend must use a separate Lisp process because the backend feature is
+read at compile time. The Makefile keys the ASDF fasl cache by backend and SSL
+backend (`build/fasl/<pnet-backend>-<ssl-backend>`), so switching `PNET_BACKEND`
+does not reuse another backend's fasls. Tests print a
+`[pnet-backend] backend=... ssl=...` line when they start.
 
 The `test-pnet-libev`, `test-pnet-puma`, and `test-pnet-libuv` targets select
-their backend directly. Other protocol tests read `PNET_BACKEND=puma|libev|libuv`
-(default `puma`) and the TLS backend from `SSL_BACKEND=lisp|ffi`, for example:
+their backend directly. The libev target runs the facade suite plus the libev
+backend-internal suite (`cl-pnet-backend-libev`), the puma target runs the
+facade suite plus `cl-puma`, and the libuv target runs the facade suite only
+because there is no libuv-specific suite. Other protocol tests read
+`PNET_BACKEND=puma|libev|libuv` (default `puma`) and the TLS backend from
+`SSL_BACKEND=lisp|ffi`, for example:
 
 ```sh
 PNET_BACKEND=libev make test-quic-core

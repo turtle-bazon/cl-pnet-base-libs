@@ -85,8 +85,10 @@ instead of hanging the suite."
 (defun check-backend! (&optional expected)
   "Fail fast on a stale fasl cache, not deep in the run.
 
-event-loop.lisp is chosen per backend at compile time into one shared cache
-dir, so a fasl built for the other backend loads fine and then misdispatches
+event-loop.lisp is chosen per backend at compile time, and the Makefile keys
+the ASDF cache by backend and SSL backend, so a correctly selected run never
+mixes backends. If someone reuses an old shared cache or loads a stale image,
+the fasl built for the other backend can load fine and then misdispatch
 everything after it - once observed as an undefined function from the wrong
 backend instead of anything diagnosable. cl-pnet:*backend* is the compiled-in
 answer; it must match what this run asked for, or the build is mixed. If this

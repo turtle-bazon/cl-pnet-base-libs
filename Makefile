@@ -33,15 +33,16 @@ LISP_BUILD_FLAGS ?= $(LISP_HEAP_FLAGS)
 LISP_RUN_BINARY ?= $(LISP)
 
 BUILD_DIR ?= $(CURDIR)/build
-FASL_CACHE ?= $(BUILD_DIR)/fasl
-ASDF_OUTPUT_TRANSLATIONS := (:output-translations (t ("$(FASL_CACHE)/" :implementation :**/ :*.*.*)) :ignore-inherited-configuration)
-export ASDF_OUTPUT_TRANSLATIONS
 
-# Backend selection is compile-time in cl-pnet. Run each backend in a separate
-# SBCL process with a clean fasl cache; never push two backend features at once.
+# Backend and TLS choices are compile-time; key the ASDF cache by both so one
+# configuration's fasls are never reused by another.
 PNET_BACKEND ?= puma
 SSL_BACKEND ?= lisp
 export PNET_BACKEND SSL_BACKEND
+
+FASL_CACHE ?= $(BUILD_DIR)/fasl/$(PNET_BACKEND)-$(SSL_BACKEND)
+ASDF_OUTPUT_TRANSLATIONS = (:output-translations (t ("$(FASL_CACHE)/" :implementation :**/ :*.*.*)) :ignore-inherited-configuration)
+export ASDF_OUTPUT_TRANSLATIONS
 
 CL_PNET_ROOT ?= $(CURDIR)
 CL_PNET_TEST_CERTS ?= $(BUILD_DIR)/test-certs
@@ -54,16 +55,17 @@ else
 BACKEND_TESTS = test-pnet-libev test-pnet-puma test-pnet-libuv
 endif
 
-.PHONY: test test-certs clean-cache clean test-pnet-libev test-pnet-puma test-pnet-libuv \
-        test-pnet-tls test-pnet-tls-libuv-ssl-ffi test-quic-core test-quic-extra \
+.PHONY: test test-protocol test-certs clean-cache clean test-pnet-libev \
+        test-pnet-puma test-pnet-libuv test-pnet-tls \
+        test-pnet-tls-libuv-ssl-ffi test-quic-core test-quic-extra \
         test-datagram test-fuzz test-fuzz-parsers check-no-leaks
 
-# Discover systems from the repo tree with ASDF; do not use Quicklisp local
-# projects here, which would generate a system-index.txt cache in the repo.
-# CL_PNET_ROOT may be a Windows mixed path when native Windows Lisps run under
-# MSYS2, where CURDIR would be an unusable POSIX path.
-CL_PNET_SOURCE_TREE = $(patsubst %/,%,$(CL_PNET_ROOT))
-ASDF_TREE = --eval '(asdf:initialize-source-registry (list :source-registry (list :tree "$(CL_PNET_SOURCE_TREE)/") :inherit-configuration))'
+# Select the backend through the shared test helper so every suite starts from
+# PNET_BACKEND/SSL_BACKEND and prints which backend it is exercising. The
+# helper also registers CL_PNET_ROOT as the ASDF source tree; CL_PNET_ROOT may
+# be a Windows mixed path when native Windows Lisps run under MSYS2.
+PROTOCOL_TESTS = test-pnet-tls test-quic-core test-quic-extra test-datagram \
+                 test-fuzz test-fuzz-parsers check-no-leaks
 
 clean-cache:
 	rm -rf "$(FASL_CACHE)"
@@ -75,27 +77,32 @@ clean:
 test-certs:
 	sh tests/make-test-certs.sh
 
-test: clean-cache $(BACKEND_TESTS) test-pnet-tls test-quic-core test-quic-extra \
-      test-datagram test-fuzz test-fuzz-parsers check-no-leaks
+test: clean-cache $(BACKEND_TESTS) $(PROTOCOL_TESTS)
 
-# Each target carries a compile-time backend choice, so each one starts from
-# a clean fasl cache even when several are prerequisites of `make test`.
+# Protocol tests use the backend selected by PNET_BACKEND (puma by default).
+test-protocol: $(PROTOCOL_TESTS)
+
+# Each target carries a compile-time backend choice, so each one has its own
+# keyed fasl cache and starts from a clean copy even when several are
+# prerequisites of `make test`.
+test-pnet-libev: override PNET_BACKEND := libev
 test-pnet-libev:
 	rm -rf "$(FASL_CACHE)"
+	@echo "=== test-pnet-libev: cl-pnet-suite + cl-pnet-backend-libev ==="
 	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) $(QL_INIT) \
-	  --eval '(pushnew :pnet-backend-libev *features*)' \
-	  $(ASDF_TREE) \
+	  --load cl-pnet/tests/pnet-backend.lisp \
 	  --eval '(ql:quickload (list :cl-pnet :fiveam :bordeaux-threads))' \
 	  --eval '(load "cl-pnet/tests/packages.lisp")' \
 	  --eval '(load "cl-pnet/tests/cl-pnet-test.lisp")' \
 	  --eval '(load "cl-pnet/tests/backend-libev-tests.lisp")' \
 	  --eval '(let ((facade (fiveam:run! (quote cl-pnet/tests::cl-pnet-suite))) (backend (fiveam:run! (quote cl-pnet/tests::cl-pnet-backend-libev)))) (uiop:quit (if (and facade backend) 0 1)))'
 
+test-pnet-puma: override PNET_BACKEND := puma
 test-pnet-puma:
 	rm -rf "$(FASL_CACHE)"
+	@echo "=== test-pnet-puma: cl-pnet-suite + cl-puma ==="
 	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) $(QL_INIT) \
-	  --eval '(pushnew :pnet-backend-puma *features*)' \
-	  $(ASDF_TREE) \
+	  --load cl-pnet/tests/pnet-backend.lisp \
 	  --eval '(ql:quickload (list :cl-pnet :fiveam :bordeaux-threads))' \
 	  --eval '(load "cl-pnet/tests/packages.lisp")' \
 	  --eval '(load "cl-pnet/tests/cl-pnet-test.lisp")' \
@@ -103,11 +110,12 @@ test-pnet-puma:
 	  --eval '(load "cl-puma/tests/cl-puma-test.lisp")' \
 	  --eval '(let ((facade (fiveam:run! (quote cl-pnet/tests::cl-pnet-suite))) (backend (fiveam:run! (quote cl-puma/tests::cl-puma)))) (uiop:quit (if (and facade backend) 0 1)))'
 
+test-pnet-libuv: override PNET_BACKEND := libuv
 test-pnet-libuv:
 	rm -rf "$(FASL_CACHE)"
+	@echo "=== test-pnet-libuv: cl-pnet-suite (no libuv-specific suite) ==="
 	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) $(QL_INIT) \
-	  --eval '(pushnew :pnet-backend-libuv *features*)' \
-	  $(ASDF_TREE) \
+	  --load cl-pnet/tests/pnet-backend.lisp \
 	  --eval '(ql:quickload (list :cl-pnet :fiveam :bordeaux-threads))' \
 	  --eval '(load "cl-pnet/tests/packages.lisp")' \
 	  --eval '(load "cl-pnet/tests/cl-pnet-test.lisp")' \
@@ -118,9 +126,11 @@ test-pnet-tls: test-certs
 	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) $(QL_INIT) \
 	  --load cl-pnet/tests/test-pnet-tls.lisp
 
+test-pnet-tls-libuv-ssl-ffi: override PNET_BACKEND := libuv
+test-pnet-tls-libuv-ssl-ffi: override SSL_BACKEND := ffi
 test-pnet-tls-libuv-ssl-ffi: test-certs
 	rm -rf "$(FASL_CACHE)"
-	PNET_BACKEND=libuv SSL_BACKEND=ffi "$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) \
+	"$(LISP)" $(LISP_BUILD_FLAGS) $(LISP_BATCH_FLAGS) \
 	  $(QL_INIT) --load cl-pnet/tests/test-pnet-tls.lisp
 
 test-quic-core: clean-cache test-certs
