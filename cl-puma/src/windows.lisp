@@ -2,37 +2,40 @@
 
 ;;; Windows backend: select()-based readiness multiplexer.
 
-(cffi:define-foreign-library puma-ws2-32
-  (:windows "ws2_32.dll"))
-(cffi:use-foreign-library puma-ws2-32)
-
-(cffi:define-foreign-library puma-kernel32
-  (:windows "kernel32.dll"))
-(cffi:use-foreign-library puma-kernel32)
-
-(defcfun ("WSAStartup" c-wsa-startup) :int
-  (wVersionRequested :unsigned-short)
-  (lpWSAData :pointer))
-(defcfun ("WSACleanup" c-wsa-cleanup) :int)
-(cffi:with-foreign-object (data :unsigned-char 512)
-  (c-wsa-startup #x0202 data))
+;;; Winsock bindings and WSAStartup live in cl-pnet-sockets.  Reuse them
+;;; instead of declaring a second set of :int socket functions here:
+;;; SOCKET is pointer-sized on 64-bit Windows, and a 32-bit declaration
+;;; truncates both handles and INVALID_SOCKET.
 
 (defconstant +fd-set-capacity+ 4096)
-(defconstant +fd-array-offset+ 8)
-(defconstant +fd-set-size+ (+ +fd-array-offset+ (* +fd-set-capacity+ 8)))
+(defconstant +fd-array-offset+
+  ;; Winsock FD_SET is { u_int fd_count; SOCKET fd_array[]; }.  SOCKET is
+  ;; pointer-sized (UINT_PTR), so the array starts at offset 8 on 64-bit
+  ;; Windows and offset 4 on 32-bit; compute it from the shared type.
+  (let ((alignment (cffi:foreign-type-alignment 'cl-pnet-sockets:pnet-socket)))
+    (* alignment (ceiling 4 alignment))))
+(defconstant +fd-set-size+
+  (+ +fd-array-offset+
+     (* +fd-set-capacity+
+        (cffi:foreign-type-size 'cl-pnet-sockets:pnet-socket))))
 (defconstant +infinite+ #xFFFFFFFF)
 
 (defun %fd-set-count (fdset) (cffi:mem-ref fdset :unsigned-int 0))
 (defun %fd-zero (fdset) (setf (cffi:mem-ref fdset :unsigned-int 0) 0))
+(defun %fd-offset (index)
+  (+ +fd-array-offset+
+     (* index (cffi:foreign-type-size 'cl-pnet-sockets:pnet-socket))))
 (defun %fd-set (fdset fd)
   (let ((count (%fd-set-count fdset)))
     (when (< count +fd-set-capacity+)
-      (setf (cffi:mem-ref fdset :unsigned-long-long (+ +fd-array-offset+ (* count 8))) fd)
+      (setf (cffi:mem-ref fdset 'cl-pnet-sockets:pnet-socket (%fd-offset count))
+            fd)
       (setf (cffi:mem-ref fdset :unsigned-int 0) (1+ count)))))
 (defun %fd-isset (fdset fd)
   (let ((count (%fd-set-count fdset)))
     (dotimes (i count nil)
-      (when (= (cffi:mem-ref fdset :unsigned-long-long (+ +fd-array-offset+ (* i 8))) fd)
+      (when (= (cffi:mem-ref fdset 'cl-pnet-sockets:pnet-socket (%fd-offset i))
+               fd)
         (return t)))))
 
 (cffi:defcstruct timeval
@@ -42,19 +45,9 @@
 (defcfun ("select" c-select) :int
   (nfds :int) (readfds :pointer) (writefds :pointer) (exceptfds :pointer) (timeout :pointer))
 
-(defcfun ("socket" c-socket) :int (domain :int) (type :int) (protocol :int))
-(defcfun ("bind" c-bind) :int (fd :int) (addr :pointer) (len :unsigned-int))
-(defcfun ("closesocket" c-closesocket) :int (fd :int))
-(defcfun ("send" c-send) :int (fd :int) (buf :pointer) (len :unsigned-int) (flags :int))
-(defcfun ("recv" c-recv) :int (fd :int) (buf :pointer) (len :unsigned-int) (flags :int))
-(defcfun ("sendto" c-sendto) :int (fd :int) (buf :pointer) (len :unsigned-int) (flags :int) (dest :pointer) (addrlen :unsigned-int))
-(defcfun ("htons" htons) :unsigned-short (hostshort :unsigned-short))
-(defcfun ("ntohs" ntohs) :unsigned-short (netshort :unsigned-short))
-(defcfun ("getsockname" c-getsockname) :int
-  (fd :int) (name :pointer) (namelen :pointer))
-
-(defconstant +af-inet+ 2)
-(defconstant +sock-dgram+ 2)
+(defun %ntohs (value)
+  (logior (ash (logand value #xff) 8)
+          (ash (logand value #xff00) -8)))
 
 (defparameter *puma-registrations* (make-hash-table :test 'eq #+sbcl :synchronized #+sbcl t))
 (defparameter *puma-events* (make-hash-table :test 'eq #+sbcl :synchronized #+sbcl t))
@@ -66,41 +59,49 @@
 ;;; Binding port 0 and asking the kernel what it got keeps two loops in one
 ;;; process from colliding on a fixed port.
 (defun make-puma (&key (max-events 1024))
-  (let* ((wake-sock (c-socket +af-inet+ +sock-dgram+ 17))
+  (let* ((wake-sock (cl-pnet-sockets:c-socket
+                     cl-pnet-sockets:+af-inet+
+                     cl-pnet-sockets:+sock-dgram+
+                     cl-pnet-sockets:+ipproto-udp+))
+         (wake-valid (cl-pnet-sockets:socket-valid-p wake-sock))
          (wake-port
-           (when (>= wake-sock 0)
+           (when wake-valid
              (cffi:with-foreign-object (addr :unsigned-char 16)
-               (setf (cffi:mem-ref addr :unsigned-short 0) +af-inet+
+               (setf (cffi:mem-ref addr :unsigned-short 0) cl-pnet-sockets:+af-inet+
                      (cffi:mem-ref addr :unsigned-short 2) 0
                      (cffi:mem-ref addr :unsigned-int 4) #x0100007F)
-               (when (zerop (c-bind wake-sock addr 16))
+               (when (zerop (cl-pnet-sockets:c-bind wake-sock addr 16))
                  (cffi:with-foreign-object (len :int)
                    (setf (cffi:mem-ref len :int) 16)
-                   (when (zerop (c-getsockname wake-sock addr len))
-                     (ntohs (cffi:mem-ref addr :unsigned-short 2)))))))))
-    (when (and wake-port (>= wake-sock 0))
-      (setf (gethash wake-sock *puma-wake-ports*) wake-port)
-      ;; Non-blocking: DRAIN-WAKE reads until the queue is empty.
-      (cffi:with-foreign-object (mode :unsigned-long)
-        (setf (cffi:mem-ref mode :unsigned-long) 1)
-        (cffi:foreign-funcall "ioctlsocket" :int wake-sock
-                              :unsigned-int #x8004667E :pointer mode :int)))
+                   (when (zerop (cl-pnet-sockets:c-getsockname wake-sock addr len))
+                     (%ntohs (cffi:mem-ref addr :unsigned-short 2))))))))
+         (wake-ready
+           ;; Non-blocking: DRAIN-WAKE reads until the queue is empty.
+           ;; A socket that failed to bind, report its port, or turn
+           ;; non-blocking is closed here rather than leaked while PUMA
+           ;; stores -1.
+           (and wake-valid wake-port
+                (zerop (cl-pnet-sockets:set-nonblocking wake-sock)))))
+    (when (and wake-valid (not wake-ready))
+      (cl-pnet-sockets:c-close wake-sock))
+    (when wake-ready
+      (setf (gethash wake-sock *puma-wake-ports*) wake-port))
     (let ((puma (%make-puma :platform :windows
                             :kernel-handle 1
-                            :wake-read-fd (if wake-port wake-sock -1)
-                            :wake-write-fd (if wake-port wake-sock -1)
+                            :wake-read-fd (if wake-ready wake-sock -1)
+                            :wake-write-fd (if wake-ready wake-sock -1)
                             :max-events max-events
                             :event-count 0)))
-      (when wake-port
+      (when wake-ready
         (push (list wake-sock +puma-readable+)
               (gethash puma *puma-registrations*)))
       puma)))
 
 (defun destroy-puma (puma)
   (let ((wake (puma-wake-read-fd puma)))
-    (when (and wake (>= wake 0))
+    (when (cl-pnet-sockets:socket-valid-p wake)
       (remhash wake *puma-wake-ports*)
-      (c-closesocket wake)))
+      (cl-pnet-sockets:c-close wake)))
   (remhash puma *puma-registrations*)
   (remhash puma *puma-events*)
   t)
@@ -130,17 +131,16 @@
   (let ((readfds (cffi:foreign-alloc :char :count +fd-set-size+))
         (writefds (cffi:foreign-alloc :char :count +fd-set-size+))
         (exceptfds (cffi:foreign-alloc :char :count +fd-set-size+))
-        (timeout-ptr (if (>= timeout-ms 0)
-                         (cffi:foreign-alloc :unsigned-char :count 8)
-                         (cffi:null-pointer))))
+        (timeout-ptr (cffi:foreign-alloc '(:struct timeval))))
     (unwind-protect
          (progn
            (%fd-zero readfds)
            (%fd-zero writefds)
            (%fd-zero exceptfds)
-           (unless (cffi:null-pointer-p timeout-ptr)
-             (setf (cffi:mem-ref timeout-ptr :long 0) (floor timeout-ms 1000)
-                   (cffi:mem-ref timeout-ptr :long 4) (* (mod timeout-ms 1000) 1000)))
+           (setf (cffi:foreign-slot-value timeout-ptr '(:struct timeval) 'tv-sec)
+                 (floor timeout-ms 1000)
+                 (cffi:foreign-slot-value timeout-ptr '(:struct timeval) 'tv-usec)
+                 (* (mod timeout-ms 1000) 1000))
            ;; Watch only what each descriptor asked for.  Putting every
            ;; socket in writefds made select return at once for any writable
            ;; socket - the loop never slept, the very fault the empty-queue
@@ -178,7 +178,7 @@
       (cffi:foreign-free readfds)
       (cffi:foreign-free writefds)
       (cffi:foreign-free exceptfds)
-      (unless (cffi:null-pointer-p timeout-ptr) (cffi:foreign-free timeout-ptr)))))
+      (cffi:foreign-free timeout-ptr))))
 
 (defun puma-event-token (puma index)
   (let ((evs (gethash puma *puma-events*)))
@@ -204,25 +204,25 @@
   "Wake a polling puma from any thread."
   (when puma
     (let* ((sock (puma-wake-write-fd puma))
-           (port (and (integerp sock) (>= sock 0)
+           (port (and (cl-pnet-sockets:socket-valid-p sock)
                       (gethash sock *puma-wake-ports*))))
       (when port
         (cffi:with-foreign-object (addr :unsigned-char 16)
-          (setf (cffi:mem-ref addr :unsigned-short 0) +af-inet+
-                (cffi:mem-ref addr :unsigned-short 2) (htons port)
+          (setf (cffi:mem-ref addr :unsigned-short 0) cl-pnet-sockets:+af-inet+
+                (cffi:mem-ref addr :unsigned-short 2) (cl-pnet-sockets:htons port)
                 (cffi:mem-ref addr :unsigned-int 4) #x0100007F)
           (cffi:with-foreign-object (byte :unsigned-char)
             (setf (cffi:mem-ref byte :unsigned-char) 1)
-            (c-sendto sock byte 1 0 addr 16))))))
+            (cl-pnet-sockets:c-sendto sock byte 1 0 addr 16))))))
   t)
 
 (defun puma-drain-wake (puma)
   "Read every queued wake datagram; the socket is non-blocking."
   (when puma
     (let ((sock (puma-wake-read-fd puma)))
-      (when (and (integerp sock) (>= sock 0))
+      (when (cl-pnet-sockets:socket-valid-p sock)
         (cffi:with-foreign-object (buf :unsigned-char 64)
-          (loop while (> (c-recv sock buf 64 0) 0))))))
+          (loop while (> (cl-pnet-sockets:c-recv sock buf 64 0) 0))))))
   nil)
 
 (defun puma-register-signal (puma signal)

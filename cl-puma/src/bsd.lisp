@@ -20,7 +20,7 @@
 
 (defconstant +f-getfl+ 3)
 (defconstant +f-setfl+ 4)
-(defconstant +o-nonblock+ #x800)
+(defconstant +o-nonblock+ #x4)
 
 (defcfun ("kqueue" c-kqueue) :int)
 
@@ -288,8 +288,12 @@ delete on its own makes a missing filter harmless."
   (let ((n (c-kevent (puma-kernel-handle puma)
                      (cffi:null-pointer) 0
                      (puma-native-events puma)
-                     1024
+                     (puma-max-events puma)
                      (%puma-timespec puma timeout-ms))))
+    (when (< n 0)
+      ;; EINTR is the only expected failure; report no events rather than
+      ;; leaving a negative count for callers that may index with it.
+      (setf n 0))
     (setf (puma-event-count puma) n)
     n))
 
@@ -324,12 +328,13 @@ delete on its own makes a missing filter harmless."
       t)))
 
 (defun puma-drain-wake (puma)
-  "Drain the pipe wake token, if present."
-  (let ((read (c-pipe-read (puma-wake-read-fd puma)
-                           (puma-wake-buffer puma)
-                           256)))
-    (when (> read 0)
-      t)))
+  "Drain every queued pipe wake token."
+  (let ((drained nil)
+        (fd (puma-wake-read-fd puma)))
+    (loop for read = (c-pipe-read fd (puma-wake-buffer puma) 256)
+          while (> read 0)
+          do (setf drained t))
+    drained))
 
 (defun puma-register-signal (puma signal)
   "Register SIGNAL with kqueue. Returns (values ok errno)."

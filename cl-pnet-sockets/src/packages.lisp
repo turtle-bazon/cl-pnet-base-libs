@@ -1,6 +1,7 @@
 (defpackage #:cl-pnet-sockets
   (:use #:cl #:cffi)
-  (:export #:c-socket
+  (:export #:pnet-socket
+           #:c-socket
            #:socket-valid-p
            #:c-bind
            #:c-listen

@@ -8,7 +8,9 @@
   ;; Unix (unchanged) and :unsigned-long-long on Windows.  Before this was
   ;; a type, a live socket handle read as :ssize by the libuv layer hit an
   ;; :int parameter and the whole listen died on a type error.
-  (cffi:defctype pnet-socket :unsigned-long-long))
+  (cffi:defctype pnet-socket
+    #+(or x86-64 x86_64 amd64 64-bit x64 win64 arm64 aarch64) :unsigned-long-long
+    #-(or x86-64 x86_64 amd64 64-bit x64 win64 arm64 aarch64) :unsigned-int))
 #-win32
 (progn
   (cffi:defctype pnet-socket :int))
@@ -807,7 +809,7 @@ SOCKET-ERROR, or (values NIL ERRNO) when the connect could not start.  The
 caller owns FD on the first two answers and closes it; on failure this
 function has already closed it."
   (let ((fd (c-socket +af-unix+ +sock-stream+ 0)))
-    (when (minusp fd)
+    (unless (socket-valid-p fd)
       (return-from connect-unix (values nil (c-errno))))
     (when (minusp (set-nonblocking fd))
       (let ((errno (c-errno)))
@@ -943,7 +945,7 @@ returned."
   (let* ((ipv6 (ipv6-address-p address))
          (family (if ipv6 +af-inet6+ +af-inet+))
          (fd (c-socket family +sock-stream+ 0)))
-    (when (minusp fd)
+    (unless (socket-valid-p fd)
       (return-from connect-tcp (values nil nil (c-errno) :socket)))
     (labels ((fail (errno stage)
                (c-close fd)
@@ -997,7 +999,7 @@ OpenSSH's StreamLocalBindUnlink: replacing a live socket is the caller's
 decision, not this function's.  MASK, when given, is the umask in force
 while the socket file is created, so its mode is #o777 less MASK."
   (let ((fd (c-socket +af-unix+ +sock-stream+ 0)))
-    (when (minusp fd)
+    (unless (socket-valid-p fd)
       (error "cannot create a Unix socket: ~A" (c-strerror (c-errno))))
     (when unlink
       ;; A failed unlink is not fatal: bind reports the real reason, and a
@@ -1029,7 +1031,7 @@ while the socket file is created, so its mode is #o777 less MASK."
 (defun accept-socket (fd)
   "Accept one pending connection on FD without blocking; NIL when none."
   (let ((connection (c-accept fd (cffi:null-pointer) (cffi:null-pointer))))
-    (when (>= connection 0) connection)))
+    (when (socket-valid-p connection) connection)))
 
 ;;; ---- Passing descriptors over a Unix socket ----
 ;;;
@@ -1255,7 +1257,7 @@ EADDRINUSE."
     (zerop (c-setsockopt fd level option optval (cffi:foreign-type-size :int)))))
 
 #+win32 (defun close-open-fd (fd)
-  (when (and fd (>= fd 0))
+  (when (socket-valid-p fd)
     (ignore-errors (c-close fd)))
   nil)
 #-win32 (defun close-open-fd (fd)
