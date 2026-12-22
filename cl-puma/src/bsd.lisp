@@ -52,6 +52,9 @@
   (fflags :uint32)
   (data :int64)
   (udata :pointer)
+  ;; FreeBSD extended struct kevent with ext[4] (64 bytes total).  Darwin
+  ;; and the other BSDs use the 32-byte classic layout.
+  #+freebsd
   (ext :uint64 :count 4))
 
 (defconstant +kqueue-event-size+
@@ -107,6 +110,7 @@
           (cffi:foreign-slot-value entry '(:struct kqueue-event) 'data) 0
           (cffi:foreign-slot-value entry '(:struct kqueue-event) 'udata)
           (cffi:make-pointer token))
+    #+freebsd
     (dotimes (i 4)
       (setf (cffi:mem-aref (cffi:foreign-slot-pointer entry '(:struct kqueue-event) 'ext) :uint64 i) 0))
     entry))
@@ -128,6 +132,7 @@
         (cffi:foreign-slot-value src '(:struct kqueue-event) 'data)
         (cffi:foreign-slot-value dest '(:struct kqueue-event) 'udata)
         (cffi:foreign-slot-value src '(:struct kqueue-event) 'udata))
+  #+freebsd
   (dotimes (i 4)
     (setf (cffi:mem-aref (cffi:foreign-slot-pointer dest '(:struct kqueue-event) 'ext) :uint64 i)
           (cffi:mem-aref (cffi:foreign-slot-pointer src '(:struct kqueue-event) 'ext) :uint64 i)))
