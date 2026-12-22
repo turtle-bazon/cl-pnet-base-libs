@@ -12,7 +12,7 @@
            :search-path ("/opt/homebrew/lib/" "/usr/local/lib/"
                          "/opt/homebrew/opt/libuv/lib/"
                          "/usr/local/opt/libuv/lib/"))
-  (:windows "libuv.dll")
+  (:windows (:or "libuv-1.dll" "libuv.dll"))
   (t (:default "libuv")))
 
 (use-foreign-library libuv)
