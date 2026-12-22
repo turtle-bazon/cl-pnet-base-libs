@@ -6,7 +6,12 @@
 (define-foreign-library libuv
   (:unix "libuv.so.1")
   (:unix "libuv.so")
-  (:darwin "libuv.dylib")
+  ;; See cl-plibev: macOS SIP removes DYLD_FALLBACK_LIBRARY_PATH before the
+  ;; shell starts, so name the Homebrew directories in the loader itself.
+  (:darwin "libuv.dylib"
+           :search-path ("/opt/homebrew/lib/" "/usr/local/lib/"
+                         "/opt/homebrew/opt/libuv/lib/"
+                         "/usr/local/opt/libuv/lib/"))
   (:windows "libuv.dll")
   (t (:default "libuv")))
 

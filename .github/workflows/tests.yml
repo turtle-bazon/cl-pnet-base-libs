@@ -114,7 +114,6 @@ jobs:
               ;;
           esac
           echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
-          echo "DYLD_FALLBACK_LIBRARY_PATH=$(brew --prefix)/lib" >> "$GITHUB_ENV"
 
       - name: Install Quicklisp and bazon-public dist
         run: |

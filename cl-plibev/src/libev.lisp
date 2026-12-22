@@ -4,7 +4,13 @@
 (define-foreign-library libev
   (:unix "libev.so.4")
   (:unix "libev.so")
-  (:darwin "libev.dylib")
+  ;; macOS runners and Homebrew installations put libev in /opt/homebrew/lib
+  ;; (arm64) or /usr/local/lib (Intel).  SIP strips DYLD_FALLBACK_LIBRARY_PATH
+  ;; from shell-launched processes, so give CFFI the keg directories directly.
+  (:darwin "libev.dylib"
+           :search-path ("/opt/homebrew/lib/" "/usr/local/lib/"
+                         "/opt/homebrew/opt/libev/lib/"
+                         "/usr/local/opt/libev/lib/"))
   (:windows "ev.dll")
   (t (:default "libev")))
 
