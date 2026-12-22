@@ -235,7 +235,9 @@ jobs:
           tar xzf "$WORK/ecl-$ECL_VERSION.tgz" -C "$WORK"
           mkdir -p "$WORK/ecl-$ECL_VERSION-install"
           cd "$WORK/ecl-$ECL_VERSION"
-          ./configure --prefix="$ECL_PREFIX" --enable-manual=no \
+          # GCC 15 defaults to C23, where bool is a keyword and ECL 24.5.10's
+          # dpp.c fallback typedef fails; build ECL in pre-C23 mode.
+          CFLAGS="-g -O2 -std=gnu17" ./configure --prefix="$ECL_PREFIX" --enable-manual=no \
             --enable-gmp=system --with-gmp-prefix=/mingw64 \
             --with-dffi=system --with-libffi-prefix=/mingw64 \
             --enable-boehm=included --enable-libatomic=included
