@@ -813,6 +813,7 @@ SO_REUSEADDR, which lets it succeed - and a privileged port would need root."
         "one refused bind closed a descriptor ~D times; >1 is a double close"
         closes)))
 
+#-win32
 (defun socket-reuseport-p (socket)
   "T when the kernel says SOCKET's descriptor carries SO_REUSEPORT.
 
@@ -2908,11 +2909,13 @@ that answers on a connection it has already closed."
                                       :int #o4000 :int)) ; O_NONBLOCK
       (values r w))))
 
+#-win32
 (defun %fd-write (fd string)
   (let ((octets (map '(vector (unsigned-byte 8)) #'char-code string)))
     (cffi:with-pointer-to-vector-data (p octets)
       (cffi:foreign-funcall "write" :int fd :pointer p :size (length octets) :long))))
 
+#-win32
 (defun %fd-read (fd)
   "What can be read from FD now, as a string; \"\" at the end, NIL when empty."
   (cffi:with-foreign-object (buf :unsigned-char 4096)
@@ -2922,6 +2925,7 @@ that answers on a connection it has already closed."
             ((zerop n) "")
             (t nil)))))
 
+#-win32
 (defun %fd-close (fd) (cffi:foreign-funcall "close" :int fd :int))
 
 (defmacro with-guarded-loop ((&optional (seconds 10)) &body body)
@@ -3001,8 +3005,11 @@ thread, stopped after SECONDS should the test's own stop never come."
 
 (test async-file-roundtrip
   "WRITE-FILE-ASYNC and READ-FILE-ASYNC complete on the loop, in order."
-  (let ((path (format nil "/tmp/cl-pnet-async-~D.bin"
-                      (random most-positive-fixnum)))
+  (let ((path (uiop:native-namestring
+               (merge-pathnames
+                (format nil "cl-pnet-async-~D.bin"
+                        (random most-positive-fixnum))
+                (uiop:temporary-directory))))
         (read-back nil)
         (error nil))
     (unwind-protect

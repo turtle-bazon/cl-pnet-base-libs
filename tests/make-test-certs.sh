@@ -11,7 +11,7 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 OUT="${CL_PNET_TEST_CERTS:-$ROOT/build/test-certs}"
 case "$OUT" in
-  /*) ;;
+  /*|[A-Za-z]:/*|[A-Za-z]:\\*) ;;
   *) OUT="$(pwd)/$OUT" ;;
 esac
 
