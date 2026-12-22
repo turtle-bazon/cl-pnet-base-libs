@@ -15,7 +15,7 @@
                        (make-pathname :name nil :type nil :defaults *load-truename*)))
 
 (require :asdf)
-(asdf:load-system :cl-pnet-quic)
+(ql:quickload :cl-pnet-quic)
 
 (setf cl-pnet-quic:*quic-client-trust-store*
       (list (merge-pathnames "server-cert.pem" *pnet-test-certs-dir*)))

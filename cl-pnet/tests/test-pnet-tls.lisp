@@ -12,8 +12,8 @@
                        (make-pathname :name nil :type nil :defaults *load-truename*)))
 
 (require :asdf)
-(asdf:load-system :cl-pnet-tls)
-(asdf:load-system :bordeaux-threads)
+(ql:quickload :cl-pnet-tls)
+(ql:quickload :bordeaux-threads)
 (load (merge-pathnames "test-utils.lisp" *load-pathname*))
 
 ;; Backend check lives in test-utils.lisp (check-backend!): same stale-fasl

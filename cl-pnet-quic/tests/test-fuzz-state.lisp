@@ -23,7 +23,7 @@
                        (make-pathname :name nil :type nil :defaults *load-truename*)))
 
 (require :asdf)
-(asdf:load-system :cl-pnet-quic)
+(ql:quickload :cl-pnet-quic)
 
 (in-package #:cl-pnet-quic)
 

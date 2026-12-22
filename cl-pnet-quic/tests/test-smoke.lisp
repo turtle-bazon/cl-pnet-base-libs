@@ -3,7 +3,7 @@
 
 
 (require :asdf)
-(asdf:load-system :cl-pnet-quic)
+(ql:quickload :cl-pnet-quic)
 
 ;;; The test server uses the repository's self-signed certificate, so the
 ;;; client has to trust it and address it by the name it carries. Without

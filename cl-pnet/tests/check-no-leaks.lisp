@@ -25,7 +25,7 @@
                                                      "../../" (make-pathname :name nil :type nil
                                                                           :defaults *load-truename*)))))))
       asdf:*central-registry*)
-(asdf:load-system :cl-pnet-sockets)
+(ql:quickload :cl-pnet-sockets)
 
 (in-package #:cl-user)
 
