@@ -1618,6 +1618,53 @@ is what an old but otherwise genuine token looks like on the wire."
 (regression retry-scid-length-checked
   "over-long Retry SCID accepted"
   (frame-error-p (lambda () (cl-pnet-quic::quic-parse-retry (u8 '(0 0 0 0 0 0 200))))))
+(regression initial-ack-uses-handshake-dcid-and-retry-token
+  "Initial ACK rotated to an issued CID or dropped the Retry token"
+  (let* ((orig (cl-pnet-quic::bytes->quic-cid (u8 '(1 2 3 4 5 6 7 8))))
+         (client-scid (cl-pnet-quic::bytes->quic-cid (u8 '(8 8 8 8 8 8 8 8))))
+         (server-scid (u8 '(9 9 9 9 9 9 9 9)))
+         (issued (cl-pnet-quic::bytes->quic-cid (u8 '(7 7 7 7 7 7 7 7))))
+         (conn (make-quic-connection :role :client :dcid orig :scid client-scid)))
+    (setf (cl-pnet-quic::quic-connection-initial-dcid conn) orig
+          (cl-pnet-quic::quic-connection-original-dcid conn) orig
+          (cl-pnet-quic::quic-connection-initial-peer-dcid conn)
+          (cl-pnet-quic::bytes->quic-cid server-scid)
+          (cl-pnet-quic::quic-connection-retry-token conn) (u8 '(1 2 3 4))
+          (cl-pnet-quic::quic-connection-dcid conn) issued)
+    (let* ((pkt (cl-pnet-quic::quic-client-build-initial-ack-bytes
+                 conn (u8 '(2 0 0 0 0 0))))
+           (decoded (cl-pnet-quic::decode-long-header pkt)))
+      (and (eq (cl-pnet-quic::quic-packet-type decoded) :initial)
+           (equalp server-scid (cl-pnet-quic::quic-cid->bytes (cl-pnet-quic::quic-packet-dcid decoded)))
+           (equalp (u8 '(1 2 3 4)) (cl-pnet-quic::quic-packet-token decoded))))))
+
+(regression late-or-duplicate-retry-is-ignored
+  "a Retry after handshake or a second Retry reset the client DCID"
+  (let* ((orig-bytes (u8 '(1 2 3 4 5 6 7 8)))
+         (orig (cl-pnet-quic::bytes->quic-cid orig-bytes))
+         (conn (make-quic-connection :role :client :dcid orig))
+         (retry-bytes (u8 '(0 0 0 0 0 0 0))))
+    (setf (cl-pnet-quic::quic-connection-original-dcid conn) orig
+          (cl-pnet-quic::quic-connection-state conn) :1rtt)
+    (let ((late (cl-pnet-quic::quic-client-handle-retry
+                 conn retry-bytes (mig-addr "127.0.0.1" 4433))))
+      (and (null late)
+           (equalp orig-bytes
+                   (cl-pnet-quic::quic-cid->bytes (cl-pnet-quic::quic-connection-dcid conn)))
+           (null (cl-pnet-quic::quic-connection-retry-scid conn))
+           (null (cl-pnet-quic::quic-connection-retry-token conn))
+           (let* ((conn2 (make-quic-connection :role :client :dcid orig))
+                  (first-scid (cl-pnet-quic::bytes->quic-cid
+                               (u8 '(4 4 4 4 4 4 4 4)))))
+             (setf (cl-pnet-quic::quic-connection-original-dcid conn2) orig
+                   (cl-pnet-quic::quic-connection-retry-scid conn2) first-scid
+                   (cl-pnet-quic::quic-connection-dcid conn2) first-scid)
+             (cl-pnet-quic::quic-client-handle-retry
+              conn2 retry-bytes (mig-addr "127.0.0.1" 4433))
+             (equalp (u8 '(4 4 4 4 4 4 4 4))
+                     (cl-pnet-quic::quic-cid->bytes
+                      (cl-pnet-quic::quic-connection-dcid conn2))))))))
+
 (regression new-cid-truncated-rejected
   "truncated NEW_CONNECTION_ID accepted"
   (frame-error-p
