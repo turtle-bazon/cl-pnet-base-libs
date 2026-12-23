@@ -14,6 +14,13 @@
 ;;; :CLOSE to drop the connection and anything else to keep it. Nothing here
 ;;; knows HTTP, or any other protocol above the records: ALPN is reported, not
 ;;; dispatched.
+;;;
+;;; A connection is used from the loop thread and from whatever threads call
+;;; TLS-SERVER-SEND, TLS-SERVER-DROP-CONNECTION or CLOSE-TLS-SERVER. Each
+;;; connection has a recursive lock around its cl-ssl context and state; the
+;;; server's connection table has its own lock, held only for table operations
+;;; and never across a connection lock or a callback. User callbacks run with
+;;; the connection lock fully released.
 
 (defvar *debug* nil
   "Log handshakes and drops to standard output when true. Per-server :DEBUG
@@ -21,6 +28,10 @@ overrides this default.")
 
 (defstruct (tls-server (:constructor %make-tls-server))
   listener
+  ;; Set under CONNECTIONS-LOCK when CLOSE-TLS-SERVER starts, so an accept
+  ;; that was already in flight cannot add a fresh connection after the
+  ;; table was snapshotted for closing.
+  (stopped nil)
   (alpn nil)
   (protocols '(:tls-1.3 :tls-1.2))
   cert-path
@@ -35,6 +46,10 @@ overrides this default.")
   (client-ca nil)
   (max-early-data nil)
   (connections (make-hash-table :test 'eq))
+  (connections-lock
+   (bordeaux-threads:make-lock "cl-pnet tls server connections"))
+  (context-lock
+   (bordeaux-threads:make-lock "cl-pnet tls server context"))
   ;; FFI backend only: a fully configured context whose OpenSSL SSL_CTX is
   ;; shared by every connection. Building it per connection re-read the
   ;; certificate and key on the event-loop thread and serialised handshakes.
@@ -53,8 +68,35 @@ overrides this default.")
   (alpn nil)                         ; protocol the peer and we agreed on
   (handshake-done nil)               ; past the handshake
   (closing nil)                      ; goodbye queued, drop on its finish
+  (dropped nil)                      ; removed and closed; never touch again
   (timer nil)                        ; goodbye fallback when the loop is gone
-  (early-data nil))                  ; buffered 0-RTT chunks pending handshake done
+  (early-data nil)                   ; buffered 0-RTT chunks pending handshake done
+  (lock (cl-pnet-tls-lock:make-tls-lock "cl-pnet tls server connection")))
+
+(defmacro with-tls-server-conn-lock ((st) &body body)
+  "Evaluate BODY holding ST's recursive lock."
+  `(cl-pnet-tls-lock:with-tls-lock-held ((tls-server-conn-state-lock ,st))
+     ,@body))
+
+(defmacro without-tls-server-conn-lock ((st) &body body)
+  "Evaluate BODY with every acquisition of ST's lock held by this thread
+released, restoring the same depth afterwards. Only valid inside
+WITH-TLS-SERVER-CONN-LOCK."
+  `(cl-pnet-tls-lock:without-tls-lock ((tls-server-conn-state-lock ,st))
+     ,@body))
+
+(defmacro with-tls-server-conn-callback ((st) &body body)
+  "Run a transport callback for ST with the lock held around entry but
+released around BODY. Safe whether the callback fires synchronously inside an
+already-locked caller or later on another thread."
+  `(with-tls-server-conn-lock (,st)
+     (without-tls-server-conn-lock (,st)
+       ,@body)))
+
+(defun tls-server-find-connection (server connection)
+  "CONNECTION's state on SERVER, looked up under the table lock."
+  (bordeaux-threads:with-lock-held ((tls-server-connections-lock server))
+    (gethash connection (tls-server-connections server))))
 
 (defun tls-server-debug-enabled (server)
   "Whether SERVER logs. The :DEBUG initarg wins; *DEBUG* is the default."
@@ -125,17 +167,20 @@ its sequence numbers are what belong to one connection. Rebuilding the
 SSL_CTX per connection read the certificate and key from disk on the loop
 thread and serialised every handshake. The template is rebuilt only when the
 certificate or key material actually changes, so hot reload still works."
+  ;; The material provider is user code and runs outside the context lock.
+  ;; The template itself is built and shared under the lock.
   #+ssl-backend-ffi
   (multiple-value-bind (cert-path key-path)
       (tls-server-context-material server)
-    (let* ((stamp (tls-server-context-stamp cert-path key-path))
-           (template (tls-server-context-template server)))
-      (unless (and template
-                   (equal stamp (tls-server-context-template-stamp server)))
-        (setf template (tls-server-build-context server cert-path key-path)
-              (tls-server-context-template server) template
-              (tls-server-context-template-stamp server) stamp))
-      (cl-ssl:tls-context-share template)))
+    (let ((stamp (tls-server-context-stamp cert-path key-path)))
+      (bordeaux-threads:with-lock-held ((tls-server-context-lock server))
+        (let ((template (tls-server-context-template server)))
+          (unless (and template
+                       (equal stamp (tls-server-context-template-stamp server)))
+            (setf template (tls-server-build-context server cert-path key-path)
+                  (tls-server-context-template server) template
+                  (tls-server-context-template-stamp server) stamp))
+          (cl-ssl:tls-context-share template)))))
   #-ssl-backend-ffi
   (multiple-value-bind (cert-path key-path)
       (tls-server-context-material server)
@@ -168,12 +213,16 @@ ON-WRITE is called with the octet count once the encrypted record has been
 accepted by the socket, so a caller sending a body piece by piece can wait
 for the previous piece before producing the next. ON-ERROR hears about a
 failed submission instead."
-  (let ((st (gethash connection (tls-server-connections server))))
+  (let ((st (tls-server-find-connection server connection)))
     (unless st
       (error "tls-server-send: unknown connection"))
-    (cl-ssl:tls-send-application-data (tls-server-conn-state-context st)
-                                      (tls-server-ub8-vector data))
-    (tls-server-flush server st :on-write on-write :on-error on-error)))
+    (with-tls-server-conn-lock (st)
+      (when (or (tls-server-conn-state-dropped st)
+                (tls-server-conn-state-closing st))
+        (error "tls-server-send: unknown connection"))
+      (cl-ssl:tls-send-application-data (tls-server-conn-state-context st)
+                                        (tls-server-ub8-vector data))
+      (tls-server-flush server st :on-write on-write :on-error on-error))))
 
 (defun tls-server-flush (server st &key on-write on-error)
   "Send whatever the TLS layer has written for ST. The buffered stream collects
@@ -181,10 +230,21 @@ the records so that one turn of the event loop turns into one write, whatever
 number of messages the turn produced. ON-WRITE and ON-ERROR are the socket
 write's own callbacks, for callers that need to pace what they send next."
   (declare (ignore server))
-  (let ((out (cl-ssl::tls-buffered-output (tls-server-conn-state-stream st))))
-    (when out
-      (cl-pnet:send-data (tls-server-conn-state-connection st) out
-                         :on-write on-write :on-error on-error))))
+  (with-tls-server-conn-lock (st)
+    (unless (tls-server-conn-state-dropped st)
+      (let ((out (cl-ssl::tls-buffered-output
+                  (tls-server-conn-state-stream st))))
+        (when out
+          (cl-pnet:send-data
+           (tls-server-conn-state-connection st) out
+           :on-write (and on-write
+                          (lambda (n)
+                            (with-tls-server-conn-callback (st)
+                              (funcall on-write n))))
+           :on-error (and on-error
+                          (lambda (status)
+                            (with-tls-server-conn-callback (st)
+                              (funcall on-error status))))))))))
 
 (defun tls-server-accept-connection (server connection)
   "A connection has arrived. It says nothing yet: the first bytes are the start
@@ -197,12 +257,20 @@ of a ClientHello, and the handshake is stepped from there."
                                          :stream stream)))
     ;; The context reads and writes this stream, so a record the peer has half
     ;; sent is finished by the next turn rather than read from its first byte.
-    (setf (cl-ssl:tls-context-stream ctx) stream
-          (gethash connection (tls-server-connections server)) st)
-    st))
+    (setf (cl-ssl:tls-context-stream ctx) stream)
+    (let ((stopped nil))
+      (bordeaux-threads:with-lock-held ((tls-server-connections-lock server))
+        (if (tls-server-stopped server)
+            (setf stopped t)
+            (setf (gethash connection (tls-server-connections server)) st)))
+      (if stopped
+          (progn
+            (cl-pnet:close-connection connection)
+            nil)
+          st))))
 
 (defun tls-server-stop-conn-timer (st)
-  "Disarm ST's goodbye fallback, if it is still armed."
+  "Disarm ST's goodbye fallback, if it is still armed. Caller holds ST's lock."
   (when (tls-server-conn-state-timer st)
     (ignore-errors
       (cl-pnet:timer-stop (tls-server-conn-state-timer st)))
@@ -210,13 +278,14 @@ of a ClientHello, and the handshake is stepped from there."
 
 (defun tls-server-send-close-notify (server st finish-thunk)
   "Say goodbye on ST's ready connection, then run FINISH-THUNK.
+Caller holds ST's lock.
 
 The client's close has the same shape: a bare TCP FIN makes the peer
-report decode_error, so both ways get a close_notify. FINISH-THUNK
-runs exactly once - through the write callbacks, immediately when
-there is nothing to send or the send is refused, or through a
-fallback timer when no running loop can deliver the callbacks.
-Only for past-handshake connections; callers handle the rest."
+report decode_error, so both ways get a close_notify. FINISH-THUNK runs
+exactly once - through the write callbacks, immediately when there is nothing
+to send or the send is refused, or through a fallback timer when no running
+loop can deliver the callbacks. Only for past-handshake connections; callers
+handle the rest."
   (declare (ignore server))
   (if (not (tls-server-conn-state-handshake-done st))
       (funcall finish-thunk)
@@ -228,21 +297,33 @@ Only for past-handshake connections; callers handle the rest."
                   (connection (tls-server-conn-state-connection st)))
               (if (or (null out) (null connection))
                   (funcall finish-thunk)
-                  (progn
-                    (setf (tls-server-conn-state-timer st)
-                          (cl-pnet:timer-start
-                           5 0
-                           (lambda () (funcall finish-thunk))))
-                    (if (cl-pnet:send-data
-                         connection out
-                         :on-write (lambda (n)
-                                     (declare (ignore n))
-                                     (funcall finish-thunk))
-                         :on-error (lambda (status)
-                                     (declare (ignore status))
-                                     (funcall finish-thunk)))
-                        nil
-                        (funcall finish-thunk))))))
+                  (let ((timer
+                          ;; Released around timer-start: a foreign creation
+                          ;; waits for the loop pump, which may be waiting for
+                          ;; this connection's lock.
+                          (without-tls-server-conn-lock (st)
+                            (cl-pnet:timer-start
+                             5 0
+                             (lambda () (funcall finish-thunk))))))
+                    (cond
+                      ((tls-server-conn-state-dropped st)
+                       (when timer
+                         (without-tls-server-conn-lock (st)
+                           (ignore-errors (cl-pnet:timer-stop timer)))))
+                      (t
+                       (when timer
+                         (setf (tls-server-conn-state-timer st) timer))
+                       (let ((accepted
+                               (cl-pnet:send-data
+                                connection out
+                                :on-write (lambda (n)
+                                            (declare (ignore n))
+                                            (funcall finish-thunk))
+                                :on-error (lambda (status)
+                                            (declare (ignore status))
+                                            (funcall finish-thunk)))))
+                         (unless accepted
+                           (funcall finish-thunk)))))))))
         (error (e)
           (declare (ignore e))
           (funcall finish-thunk)))))
@@ -251,17 +332,24 @@ Only for past-handshake connections; callers handle the rest."
   "The connection is over, or was never going to be. Nothing is left
 to read and anything already written has gone with the socket.
 ON-CLOSE hears about it last, so per-connection application state can
-die with the connection. Exactly once: the hash entry is the guard."
-  (when (gethash connection (tls-server-connections server))
-    (when (tls-server-debug-enabled server)
-      (format t "TLS: dropping connection~A~%"
-              (if why (format nil ": ~A" why) ""))
-      (force-output))
-    (tls-server-stop-conn-timer st)
-    (remhash connection (tls-server-connections server))
-    (cl-pnet:close-connection connection)
-    (when (tls-server-on-close server)
-      (funcall (tls-server-on-close server) server connection why))))
+die with the connection. Exactly once: the DROPPED flag is the guard,
+checked under ST's lock."
+  (with-tls-server-conn-lock (st)
+    (unless (tls-server-conn-state-dropped st)
+      (setf (tls-server-conn-state-dropped st) t)
+      (when (tls-server-debug-enabled server)
+        (format t "TLS: dropping connection~A~%"
+                (if why (format nil ": ~A" why) ""))
+        (force-output))
+      (tls-server-stop-conn-timer st)
+      (bordeaux-threads:with-lock-held ((tls-server-connections-lock server))
+        (remhash connection (tls-server-connections server)))
+      (without-tls-server-conn-lock (st)
+        (cl-pnet:close-connection connection))
+      (let ((on-close (tls-server-on-close server)))
+        (when on-close
+          (without-tls-server-conn-lock (st)
+            (funcall on-close server connection why)))))))
 
 (defun tls-server-drop-connection (server connection &optional why)
   "Drop CONNECTION, saying goodbye first when there is a session to
@@ -269,14 +357,16 @@ close. The TCP close waits for the goodbye: closing first cancels
 queued bytes, so a synchronous close after the response loses the
 close_notify it just queued. A second drop finds :closing and does
 nothing; the goodbye's finish does the dropping."
-  (let ((st (gethash connection (tls-server-connections server))))
+  (let ((st (tls-server-find-connection server connection)))
     (when st
-      (unless (tls-server-conn-state-closing st)
-        (setf (tls-server-conn-state-closing st) t)
-        (tls-server-send-close-notify
-         server st
-         (lambda ()
-           (tls-server-drop-now server connection st why)))))))
+      (with-tls-server-conn-lock (st)
+        (unless (or (tls-server-conn-state-closing st)
+                    (tls-server-conn-state-dropped st))
+          (setf (tls-server-conn-state-closing st) t)
+          (tls-server-send-close-notify
+           server st
+           (lambda ()
+             (tls-server-drop-now server connection st why))))))))
 
 (defun tls-server-report-signalled (server e)
   "Print E and where it was signalled, then hand it back - when this server
@@ -306,34 +396,42 @@ what the caller is about to handle anyway."
 
 (defun tls-server-conn-read (server connection data)
   "The event loop has bytes for this connection, or NIL for the end of it."
-  (let ((st (gethash connection (tls-server-connections server))))
+  (let ((st (tls-server-find-connection server connection)))
     (unless st
       (return-from tls-server-conn-read nil))
-    ;; Dying already: the goodbye's finish drops. Anything arriving now
-    ;; is a peer racing our close, not a new turn to step.
-    (when (tls-server-conn-state-closing st)
-      (return-from tls-server-conn-read nil))
-    (if (null data)
-        ;; The peer is gone. Hand back whatever the TLS layer had written for
-        ;; it, which for a close_notify is a record the peer will not read.
-        (progn (tls-server-flush server st)
-               (tls-server-drop-connection server connection "peer closed"))
-        (handler-case
-            ;; Whatever this turn produced goes to the socket before anything
-            ;; decides the connection is finished, or the response of a
-            ;; connection that answers and then closes is the one that is lost.
-            (let ((status (tls-server-step-once server st data)))
-              (tls-server-flush server st)
-              (when (eq status :closed)
-                (tls-server-drop-connection server connection "finished")))
-          (cl-ssl::tls-need-more-input ()
-            ;; A step that ran out of bytes has already asked for them, and
-            ;; whatever it wrote before running out still has to go out.
-            (tls-server-flush server st))
-          (error (e)
-            (when (tls-server-on-error server)
-              (funcall (tls-server-on-error server) server connection e))
-            (tls-server-drop-connection server connection e))))))
+    (with-tls-server-conn-lock (st)
+      ;; Dying already: the goodbye's finish drops. Anything arriving now
+      ;; is a peer racing our close, not a new turn to step.
+      (when (or (tls-server-conn-state-closing st)
+                (tls-server-conn-state-dropped st))
+        (return-from tls-server-conn-read nil))
+      (if (null data)
+          ;; The peer is gone. Hand back whatever the TLS layer had written for
+          ;; it, which for a close_notify is a record the peer will not read.
+          (progn (tls-server-flush server st)
+                 (tls-server-drop-connection server connection "peer closed"))
+          (handler-case
+              ;; Whatever this turn produced goes to the socket before anything
+              ;; decides the connection is finished, or the response of a
+              ;; connection that answers and then closes is the one that is lost.
+              (let ((status (tls-server-step-once server st data)))
+                (unless (or (tls-server-conn-state-closing st)
+                            (tls-server-conn-state-dropped st))
+                  (tls-server-flush server st))
+                (when (eq status :closed)
+                  (tls-server-drop-connection server connection "finished")))
+            (cl-ssl::tls-need-more-input ()
+              ;; A step that ran out of bytes has already asked for them, and
+              ;; whatever it wrote before running out still has to go out.
+              (unless (or (tls-server-conn-state-closing st)
+                          (tls-server-conn-state-dropped st))
+                (tls-server-flush server st)))
+            (error (e)
+              (let ((on-error (tls-server-on-error server)))
+                (when on-error
+                  (without-tls-server-conn-lock (st)
+                    (funcall on-error server connection e))))
+              (tls-server-drop-connection server connection e)))))))
 
 (defun tls-server-advance (st data)
   "Feed DATA to the TLS layer and give it every step it can take with it. Each
@@ -402,9 +500,14 @@ connection with \"called a function you should not call\"."
 (defun tls-server-flush-early-data (st)
   "Dispatch buffered 0-RTT early data to the application now that the
 handshake is complete."
-  (dolist (chunk (reverse (tls-server-conn-state-early-data st)))
-    (tls-server-handle-plaintext st chunk))
-  (setf (tls-server-conn-state-early-data st) nil))
+  (let ((chunks (reverse (tls-server-conn-state-early-data st))))
+    (setf (tls-server-conn-state-early-data st) nil)
+    (dolist (chunk chunks)
+      (when (or (tls-server-conn-state-closing st)
+                (tls-server-conn-state-dropped st))
+        (return))
+      (when (eq (tls-server-handle-plaintext st chunk) :close)
+        (return)))))
 
 (defun tls-server-handshake-done (st)
   "The handshake is finished: remember what we agreed on so the bytes that come
@@ -423,35 +526,54 @@ record that is still arriving is left in the reader, and the next call
 finishes it. Returns :eof once the peer is gone, and :ok while it is not."
   (block read-all
     (loop
+      (when (or (tls-server-conn-state-closing st)
+                (tls-server-conn-state-dropped st))
+        (return-from read-all :eof))
       (multiple-value-bind (plain status)
           (cl-ssl:tls-receive-application-data-step
            (tls-server-conn-state-context st))
         (ecase status
           (:starved (return-from read-all :ok))
           (:eof (return-from read-all :eof))
-          (:ok (when (eq (tls-server-handle-plaintext st plain) :close)
-                 (return-from read-all :eof))))))))
+          (:ok
+           (when (eq (tls-server-handle-plaintext st plain) :close)
+             (return-from read-all :eof))
+           ;; The callback may have dropped or started closing the connection
+           ;; while the lock was released around it.
+           (when (or (tls-server-conn-state-closing st)
+                     (tls-server-conn-state-dropped st))
+             (return-from read-all :eof))))))))
 
 (defun tls-server-handle-plaintext (st plain)
   "One record of the peer's application data, to whoever owns this server.
 The callback answers :CLOSE to drop the connection after this turn - which is
-also what a callback that signals gets, via the drop in CONN-READ."
+also what a callback that signals gets, via the drop in CONN-READ. The lock is
+released around the callback."
   (let* ((server (tls-server-conn-state-server st))
-         (answer (funcall (tls-server-on-data server) server
-                          (tls-server-conn-state-connection st)
-                          (tls-server-conn-state-alpn st)
-                          plain)))
-    (tls-server-flush server st)
-    (when (eq answer :close) :close)))
+         (connection (tls-server-conn-state-connection st))
+         (alpn (tls-server-conn-state-alpn st))
+         (answer nil))
+    (without-tls-server-conn-lock (st)
+      (setf answer (funcall (tls-server-on-data server) server
+                            connection alpn plain)))
+    (unless (or (tls-server-conn-state-closing st)
+                (tls-server-conn-state-dropped st))
+      (tls-server-flush server st)
+      (when (eq answer :close) :close))))
 
 (defun tls-server-connection-alpn (server connection)
   "The ALPN protocol negotiated on CONNECTION, or NIL before (or without) one."
-  (let ((st (gethash connection (tls-server-connections server))))
-    (and st (tls-server-conn-state-alpn st))))
+  (let ((st (tls-server-find-connection server connection)))
+    (when st
+      (with-tls-server-conn-lock (st)
+        (tls-server-conn-state-alpn st)))))
 
 (defun tls-server-port (server)
   "The port SERVER's listener is bound to."
-  (cl-pnet:listener-bound-port (tls-server-listener server)))
+  (let ((listener
+          (bordeaux-threads:with-lock-held ((tls-server-connections-lock server))
+            (tls-server-listener server))))
+    (and listener (cl-pnet:listener-bound-port listener))))
 
 (defun make-tls-server (&key (address "127.0.0.1") (port 0)
                              cert-path key-path certificate-provider
@@ -520,12 +642,19 @@ caller's business alone."
   "Stop SERVER's listener and drop every connection it is serving.
 Each connection says its own goodbye first, through the same gated
 close as any other drop; the finishes land on the loop."
-  (maphash (lambda (connection st)
-             (declare (ignore st))
-             (tls-server-drop-connection
-              server connection "server stopping"))
-           (tls-server-connections server))
-  (when (tls-server-listener server)
-    (cl-pnet:close-listener (tls-server-listener server))
-    (setf (tls-server-listener server) nil))
+  (let ((connections nil)
+        (listener nil))
+    (bordeaux-threads:with-lock-held ((tls-server-connections-lock server))
+      (setf (tls-server-stopped server) t)
+      (maphash (lambda (connection st)
+                 (declare (ignore st))
+                 (push connection connections))
+               (tls-server-connections server))
+      (setf listener (tls-server-listener server)
+            (tls-server-listener server) nil))
+    (dolist (connection connections)
+      (tls-server-drop-connection
+       server connection "server stopping"))
+    (when listener
+      (cl-pnet:close-listener listener)))
   (values))

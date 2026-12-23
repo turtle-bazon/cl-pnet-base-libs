@@ -4,10 +4,12 @@
   :author "turtle"
   :license "GPL-3.0-or-later"
   :depends-on ("cl-pnet"
-               "cl-ssl")
+               "cl-ssl"
+               "bordeaux-threads")
   :serial t
   :components ((:module "src"
                 :serial t
                 :components ((:file "packages")
+                             (:file "lock")
                              (:file "tls-client")
                              (:file "tls-server")))))

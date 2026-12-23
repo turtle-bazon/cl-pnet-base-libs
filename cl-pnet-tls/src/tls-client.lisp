@@ -9,6 +9,12 @@
 ;;; CL-SSL:TLS-RECEIVE-APPLICATION-DATA-STEP. Bytes received before the client
 ;;; is ready are not application data, and bytes sent before it is ready are
 ;;; queued rather than refused.
+;;;
+;;; A client is used from the loop thread (read and timeout callbacks) and from
+;;; whatever thread called TLS-CLIENT-SEND or TLS-CLIENT-CLOSE. The recursive
+;;; lock serializes those users around the cl-ssl context and the state below;
+;;; user callbacks run with the lock fully released, so they may re-enter the
+;;; client or take their own locks without inverting ours.
 
 (defstruct (tls-client-state (:constructor %make-tls-client-state))
   connection
@@ -16,20 +22,38 @@
   stream
   (phase :connecting)
   (alpn nil)
+  ;; Set before a ready connection's goodbye is started: no more records are
+  ;; read or sent while close_notify is in flight.
+  (closing nil)
   on-open
   on-data
   on-error
   on-close
   (pending nil)
-  (timer nil))
+  (timer nil)
+  (lock (cl-pnet-tls-lock:make-tls-lock "cl-pnet tls client")))
+
+(defmacro with-tls-client-lock ((client) &body body)
+  "Evaluate BODY holding CLIENT's recursive lock."
+  `(cl-pnet-tls-lock:with-tls-lock-held ((tls-client-state-lock ,client))
+     ,@body))
+
+(defmacro without-tls-client-lock ((client) &body body)
+  "Evaluate BODY with every acquisition of CLIENT's lock held by this thread
+released, restoring the same depth afterwards. Only valid inside
+WITH-TLS-CLIENT-LOCK. Used for user callbacks and loop-pump waits."
+  `(cl-pnet-tls-lock:without-tls-lock ((tls-client-state-lock ,client))
+     ,@body))
 
 (defun tls-client-phase (client)
   "CLIENT's phase: :CONNECTING, :HANDSHAKE, :READY, or :CLOSED."
-  (tls-client-state-phase client))
+  (with-tls-client-lock (client)
+    (tls-client-state-phase client)))
 
 (defun tls-client-alpn (client)
   "The ALPN protocol negotiated for CLIENT, or NIL."
-  (tls-client-state-alpn client))
+  (with-tls-client-lock (client)
+    (tls-client-state-alpn client)))
 
 (defun %tls-client-bytes (data)
   "DATA as a new simple (UNSIGNED-BYTE 8) vector."
@@ -41,14 +65,14 @@
               (if (characterp element) (char-code element) element))))))
 
 (defun %tls-client-stop-timer (client)
-  "Disarm CLIENT's timeout, if it has one."
+  "Disarm CLIENT's timeout, if it has one. Caller holds the lock."
   (let ((timer (tls-client-state-timer client)))
     (when timer
       (setf (tls-client-state-timer client) nil)
       (cl-pnet:timer-stop timer))))
 
 (defun %tls-client-flush (client)
-  "Send whatever the TLS layer has written for CLIENT."
+  "Send whatever the TLS layer has written for CLIENT. Caller holds the lock."
   (let ((out (cl-ssl:tls-buffered-output (tls-client-state-stream client))))
     (when out
       (let ((connection (tls-client-state-connection client)))
@@ -58,91 +82,121 @@
                              (%tls-client-fail client status)))
           (%tls-client-fail client :send-failed))))))
 
-(defun %tls-client-finish (client reason kind)
+(defun %tls-client-finish-locked (client reason kind)
   "CLIENT is over because of REASON. Tell its KIND callback once - :ERROR to
-on-error, anything else to on-close. The two paths differ in that one line."
+on-error, anything else to on-close. Caller holds the lock; the lock is dropped
+while the TCP connection closes and while the user callback runs."
   (unless (eq (tls-client-state-phase client) :closed)
-    (setf (tls-client-state-phase client) :closed)
+    (setf (tls-client-state-phase client) :closed
+          (tls-client-state-closing client) nil)
     (%tls-client-stop-timer client)
-    (when (tls-client-state-connection client)
-      (cl-pnet:close-connection (tls-client-state-connection client)))
-    (ecase kind
-      (:error (when (tls-client-state-on-error client)
-                (funcall (tls-client-state-on-error client) client reason)))
-      (:close (when (tls-client-state-on-close client)
-                (funcall (tls-client-state-on-close client) client reason))))))
+    (let ((connection (tls-client-state-connection client))
+          (callback (ecase kind
+                      (:error (tls-client-state-on-error client))
+                      (:close (tls-client-state-on-close client)))))
+      (when connection
+        (without-tls-client-lock (client)
+          (cl-pnet:close-connection connection)))
+      (when callback
+        (without-tls-client-lock (client)
+          (funcall callback client reason))))))
+
+(defun %tls-client-finish (client reason kind)
+  "Locked entry point for %TLS-CLIENT-FINISH-LOCKED."
+  (with-tls-client-lock (client)
+    (%tls-client-finish-locked client reason kind)))
 
 (defun %tls-client-fail (client reason)
   "CLIENT is over because of REASON. Tell its error callback once."
   (%tls-client-finish client reason :error))
 
-(defun %tls-client-send-close-notify (client finish-thunk)
-  "Say goodbye on CLIENT's ready connection, then run FINISH-THUNK.
+(defun %tls-client-close-finished (client reason)
+  "The close_notify started by TLS-CLIENT-CLOSE was written or given up on."
+  (with-tls-client-lock (client)
+    (unless (eq (tls-client-state-phase client) :closed)
+      (%tls-client-finish-locked client reason :close))))
 
-A bare TCP FIN makes the peer report decode_error; close_notify both
-ways is the clean close. FINISH-THUNK runs exactly once: through the
-write callbacks when the send resolves, immediately when there is
-nothing to send or the send is refused, or through a fallback timer
-when no running loop can deliver the callbacks. Anything that signals
-on the way - dead socket, torn-down context - finishes immediately
-instead. Only for ready connections; callers handle the rest."
-  (if (not (eq (tls-client-state-phase client) :ready))
-      (funcall finish-thunk)
-      (handler-case
-          (progn
-            (cl-ssl:tls-close (tls-client-state-context client))
-            (let ((out (cl-ssl:tls-buffered-output
-                        (tls-client-state-stream client)))
-                  (connection (tls-client-state-connection client)))
-              (if (or (null out) (null connection))
-                  (funcall finish-thunk)
-                  (progn
-                    ;; Armed before the send: without a running loop the
-                    ;; callbacks below never fire, and the close must still
-                    ;; happen. Five seconds is generous - delivery normally
-                    ;; takes milliseconds - and the finish disarms it, so it
-                    ;; only ever fires for a loop that cannot deliver.
-                    (setf (tls-client-state-timer client)
-                          (cl-pnet:timer-start
-                           5 0
-                           (lambda () (funcall finish-thunk))))
-                    (if (cl-pnet:send-data
-                         connection out
-                         :on-write (lambda (n)
-                                     (declare (ignore n))
-                                     (funcall finish-thunk))
-                         :on-error (lambda (status)
-                                     (declare (ignore status))
-                                     (funcall finish-thunk)))
-                        ;; Accepted: the report comes through the callbacks
-                        ;; above, or the fallback if they never come.
-                        nil
-                        ;; Refused: finish now; the timer disarms itself.
-                        (funcall finish-thunk))))))
-        (error (e)
-          (declare (ignore e))
-          (funcall finish-thunk)))))
+(defun %tls-client-send-close-notify (client reason)
+  "Say goodbye on CLIENT's ready connection, then finish it with REASON.
+Caller holds the lock and CLIENT is ready and marked closing.
+
+A bare TCP FIN makes the peer report decode_error; close_notify both ways is
+the clean close. The finish runs exactly once: through the write callbacks
+when the send resolves, immediately when there is nothing to send or the send
+is refused, or through a fallback timer when no running loop can deliver the
+callbacks. Anything that signals on the way - dead socket, torn-down context -
+finishes immediately instead."
+  (handler-case
+      (progn
+        (cl-ssl:tls-close (tls-client-state-context client))
+        (let ((out (cl-ssl:tls-buffered-output
+                    (tls-client-state-stream client)))
+              (connection (tls-client-state-connection client)))
+          (if (or (null out) (null connection))
+              (%tls-client-finish-locked client reason :close)
+              (let ((timer
+                      ;; The lock is released around timer-start: a foreign
+                      ;; start waits for the loop pump, which may itself be
+                      ;; waiting for this client's lock.
+                      (without-tls-client-lock (client)
+                        (cl-pnet:timer-start
+                         5 0
+                         (lambda () (%tls-client-close-finished client reason))))))
+                (cond
+                  ((eq (tls-client-state-phase client) :closed)
+                   (when timer
+                     (without-tls-client-lock (client)
+                       (ignore-errors (cl-pnet:timer-stop timer)))))
+                  (t
+                   (when timer
+                     (setf (tls-client-state-timer client) timer))
+                   (let ((accepted
+                           (cl-pnet:send-data
+                            connection out
+                            :on-write (lambda (n)
+                                        (declare (ignore n))
+                                        (%tls-client-close-finished
+                                         client reason))
+                            :on-error (lambda (status)
+                                        (declare (ignore status))
+                                        (%tls-client-close-finished
+                                         client reason)))))
+                     ;; Accepted: the report comes through the callbacks
+                     ;; above, or the fallback if they never come. Refused:
+                     ;; finish now; the timer disarms itself.
+                     (unless accepted
+                       (%tls-client-close-finished client reason)))))))))
+    (error (e)
+      (declare (ignore e))
+      (%tls-client-close-finished client reason))))
 
 (defun %tls-client-closed (client reason)
   "CLIENT is over without an error. Tell its close callback once.
 
 The TCP close waits for the goodbye when there is one: closing first
 cancels queued bytes, so a synchronous close after an async send loses
-the close_notify it just queued. A second close finds :closed. Closing
-mid-handshake stays an abortive TCP close, which is ordinary TLS
+the close_notify it just queued. A second close finds :closed or :closing.
+Closing mid-handshake stays an abortive TCP close, which is ordinary TLS
 behavior."
-  (%tls-client-send-close-notify
-   client
-   (lambda () (%tls-client-finish client reason :close))))
+  (with-tls-client-lock (client)
+    (unless (or (eq (tls-client-state-phase client) :closed)
+                (tls-client-state-closing client))
+      (if (not (eq (tls-client-state-phase client) :ready))
+          (%tls-client-finish-locked client reason :close)
+          (progn
+            (setf (tls-client-state-closing client) t)
+            (%tls-client-send-close-notify client reason))))))
 
 (defun %tls-client-send-now (client bytes)
-  "Encrypt BYTES as application data and send the resulting records."
+  "Encrypt BYTES as application data and send the resulting records.
+Caller holds the lock."
   (cl-ssl:tls-send-application-data (tls-client-state-context client) bytes)
   (%tls-client-flush client)
   (not (eq (tls-client-state-phase client) :closed)))
 
 (defun %tls-client-ready (client)
-  "The handshake is done: remember ALPN and send what waited for it."
+  "The handshake is done: remember ALPN and send what waited for it.
+Caller holds the lock."
   (let ((queued (tls-client-state-pending client)))
     (setf (tls-client-state-phase client) :ready
           (tls-client-state-alpn client)
@@ -152,14 +206,20 @@ behavior."
     ;; healthy connection the moment it outlives :timeout.
     (%tls-client-stop-timer client)
     (dolist (bytes queued)
-      (%tls-client-send-now client bytes))
-    (%tls-client-flush client)
-    (when (tls-client-state-on-open client)
-      (funcall (tls-client-state-on-open client)
-               client (tls-client-state-alpn client)))))
+      (when (eq (tls-client-state-phase client) :ready)
+        (%tls-client-send-now client bytes)))
+    (when (eq (tls-client-state-phase client) :ready)
+      (%tls-client-flush client))
+    (when (eq (tls-client-state-phase client) :ready)
+      (let ((on-open (tls-client-state-on-open client))
+            (alpn (tls-client-state-alpn client)))
+        (when on-open
+          (without-tls-client-lock (client)
+            (funcall on-open client alpn)))))))
 
 (defun %tls-client-advance-handshake (client)
-  "Take every handshake step CLIENT can take with the bytes it has."
+  "Take every handshake step CLIENT can take with the bytes it has.
+Caller holds the lock."
   (handler-case
       (progn
         (multiple-value-bind (context status)
@@ -170,15 +230,23 @@ behavior."
             (:starved nil)
             (:peer-gone (%tls-client-closed client :peer-closed))
             (:done (%tls-client-ready client))))
-        (%tls-client-flush client))
+        (unless (or (eq (tls-client-state-phase client) :closed)
+                    (tls-client-state-closing client))
+          (%tls-client-flush client)))
     (cl-ssl:tls-need-more-input ()
-      (%tls-client-flush client))
+      (unless (or (eq (tls-client-state-phase client) :closed)
+                  (tls-client-state-closing client))
+        (%tls-client-flush client)))
     (error (e)
       (%tls-client-fail client e))))
 
 (defun %tls-client-read-application (client)
-  "Hand every whole application record to CLIENT's data callback."
+  "Hand every whole application record to CLIENT's data callback.
+Caller holds the lock; the lock is released around each callback."
   (loop
+    (when (or (eq (tls-client-state-phase client) :closed)
+              (tls-client-state-closing client))
+      (return nil))
     (multiple-value-bind (plain status)
         (cl-ssl:tls-receive-application-data-step
          (tls-client-state-context client))
@@ -186,38 +254,51 @@ behavior."
         (:starved (return nil))
         (:eof (return (%tls-client-closed client :peer-closed)))
         (:ok
-         (when (tls-client-state-on-data client)
-           (funcall (tls-client-state-on-data client) client plain))
-         (when (eq (tls-client-state-phase client) :closed)
+         (let ((on-data (tls-client-state-on-data client)))
+           (when (and on-data
+                      (eq (tls-client-state-phase client) :ready)
+                      (not (tls-client-state-closing client)))
+             (without-tls-client-lock (client)
+               (funcall on-data client plain))))
+         ;; Re-checked after the callback: it may have closed this client.
+         (when (or (eq (tls-client-state-phase client) :closed)
+                   (tls-client-state-closing client))
            (return nil)))))))
 
 (defun %tls-client-read (client data)
   "The event loop has DATA for CLIENT, or NIL for the end of it."
-  (unless (eq (tls-client-state-phase client) :closed)
-    (if (null data)
-        (%tls-client-closed client :peer-closed)
-        (handler-case
-            (progn
-              (cl-ssl:tls-buffered-feed (tls-client-state-stream client) data)
-              (unless (eq (tls-client-state-phase client) :ready)
-                (%tls-client-advance-handshake client))
-              (when (eq (tls-client-state-phase client) :ready)
-                (%tls-client-read-application client)))
-          (cl-ssl:tls-need-more-input ()
-            (%tls-client-flush client))
-          (error (e)
-            (%tls-client-fail client e))))))
+  (with-tls-client-lock (client)
+    (unless (or (eq (tls-client-state-phase client) :closed)
+                (tls-client-state-closing client))
+      (if (null data)
+          (%tls-client-closed client :peer-closed)
+          (handler-case
+              (progn
+                (cl-ssl:tls-buffered-feed (tls-client-state-stream client) data)
+                (unless (eq (tls-client-state-phase client) :ready)
+                  (%tls-client-advance-handshake client))
+                (when (and (eq (tls-client-state-phase client) :ready)
+                           (not (tls-client-state-closing client)))
+                  (%tls-client-read-application client)))
+            (cl-ssl:tls-need-more-input ()
+              (unless (or (eq (tls-client-state-phase client) :closed)
+                          (tls-client-state-closing client))
+                (%tls-client-flush client)))
+            (error (e)
+              (%tls-client-fail client e)))))))
 
 (defun %tls-client-begin (client connection)
   "The TCP connection is up: start the TLS handshake over it."
-  (unless (eq (tls-client-state-phase client) :closed)
-    (handler-case
-        (progn
-          (setf (tls-client-state-connection client) connection
-                (tls-client-state-phase client) :handshake)
-          (%tls-client-advance-handshake client))
-      (error (e)
-        (%tls-client-fail client e)))))
+  (with-tls-client-lock (client)
+    (unless (or (eq (tls-client-state-phase client) :closed)
+                (tls-client-state-closing client))
+      (handler-case
+          (progn
+            (setf (tls-client-state-connection client) connection
+                  (tls-client-state-phase client) :handshake)
+            (%tls-client-advance-handshake client))
+        (error (e)
+          (%tls-client-fail client e))))))
 
 (defun %tls-client-context (&key protocols verify-mode ca-certificates
                                    hostname alpn)
@@ -240,6 +321,32 @@ explicit way to ignore certificate errors."
      :ca-certificates trust
      :hostname hostname)))
 
+(defun %tls-client-arm-timeout (client timeout)
+  "Arm CLIENT's TIMEOUT if it is still in the handshake. The lock is released
+around timer-start so the loop pump can service a foreign timer creation
+without waiting on this client's lock."
+  (when timeout
+    (with-tls-client-lock (client)
+      (when (and (member (tls-client-state-phase client)
+                         '(:connecting :handshake))
+                 (not (tls-client-state-closing client))
+                 (null (tls-client-state-timer client)))
+        (let ((timer
+                (without-tls-client-lock (client)
+                  (cl-pnet:timer-start
+                   timeout 0
+                   (lambda () (%tls-client-fail client :timeout))))))
+          (cond
+            ((and timer
+                  (not (eq (tls-client-state-phase client) :closed))
+                  (member (tls-client-state-phase client)
+                          '(:connecting :handshake))
+                  (null (tls-client-state-timer client)))
+             (setf (tls-client-state-timer client) timer))
+            (timer
+             (without-tls-client-lock (client)
+               (ignore-errors (cl-pnet:timer-stop timer))))))))))
+
 (defun %tls-client-connect (client address port timeout)
   "Connect CLIENT's TCP transport and arm its optional TIMEOUT."
   (labels ((on-read (data)
@@ -256,13 +363,10 @@ explicit way to ignore certificate errors."
       (unless connection
         (%tls-client-fail client :connect-failed)
         (return-from %tls-client-connect nil))
-      (setf (tls-client-state-connection client) connection)
-      (when timeout
-        (setf (tls-client-state-timer client)
-              (cl-pnet:timer-start
-               timeout 0
-               (lambda ()
-                 (%tls-client-fail client :timeout)))))
+      (with-tls-client-lock (client)
+        (unless (eq (tls-client-state-phase client) :closed)
+          (setf (tls-client-state-connection client) connection)))
+      (%tls-client-arm-timeout client timeout)
       connection)))
 
 (defun make-tls-client (address port &key protocols alpn verify-mode
@@ -315,25 +419,28 @@ existing connection without creating a new TCP connection."
     ;; plaintext callback.
     (cl-pnet:tcp-read connection (lambda (data) (%tls-client-read client data)))
     (%tls-client-begin client connection)
-    (when timeout
-      (setf (tls-client-state-timer client)
-            (cl-pnet:timer-start
-             timeout 0
-             (lambda ()
-               (%tls-client-fail client :timeout)))))
+    (%tls-client-arm-timeout client timeout)
     client))
 
 (defun tls-client-send (client data)
   "Send DATA as TLS application data, queuing it until the handshake is done.
-Returns T when the bytes were accepted and NIL when CLIENT is closed."
+Returns T when the bytes were accepted and NIL when CLIENT is closed or
+closing."
   (let ((bytes (%tls-client-bytes data)))
-    (ecase (tls-client-state-phase client)
-      (:ready (%tls-client-send-now client bytes))
-      ((:connecting :handshake)
-       (setf (tls-client-state-pending client)
-             (nconc (tls-client-state-pending client) (list bytes)))
-       t)
-      (:closed nil))))
+    (with-tls-client-lock (client)
+      (ecase (tls-client-state-phase client)
+        (:ready
+         (if (tls-client-state-closing client)
+             nil
+             (%tls-client-send-now client bytes)))
+        ((:connecting :handshake)
+         (if (tls-client-state-closing client)
+             nil
+             (progn
+               (setf (tls-client-state-pending client)
+                     (nconc (tls-client-state-pending client) (list bytes)))
+               t)))
+        (:closed nil)))))
 
 (defun tls-client-close (client)
   "Close CLIENT and tell its close callback. Safe to call more than once."

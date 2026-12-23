@@ -1,3 +1,9 @@
+(defpackage #:cl-pnet-tls-lock
+  (:use #:cl)
+  (:export #:make-tls-lock
+           #:with-tls-lock-held
+           #:without-tls-lock))
+
 (defpackage #:cl-pnet-tls-client
   (:use #:cl)
   (:export #:make-tls-client
