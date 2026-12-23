@@ -56,7 +56,7 @@
   (is (fboundp 'cl-pnet:close-connection))
   (is (fboundp 'cl-pnet:make-udp-client)))
 
-#-win32 (test tcp-connection-refused
+#-(or win32 windows) (test tcp-connection-refused
   "A refused connection reports via on-error, asynchronously.
 
 make-tcp-connection returns a connection object immediately; the refusal
@@ -813,7 +813,7 @@ SO_REUSEADDR, which lets it succeed - and a privileged port would need root."
         "one refused bind closed a descriptor ~D times; >1 is a double close"
         closes)))
 
-#-win32
+#-(or win32 windows)
 (defun socket-reuseport-p (socket)
   "T when the kernel says SOCKET's descriptor carries SO_REUSEPORT.
 
@@ -881,7 +881,7 @@ privates at compile time breaks the other backend's build."
                (sleep 0.01))
       (funcall running))))
 
-#-win32 (test udp-reuseport-group
+#-(or win32 windows) (test udp-reuseport-group
   "Two UDP sockets bind one port when both ask for :reuseport t, and one
 datagram reaches exactly one of them.
 
@@ -941,7 +941,7 @@ spreading a second receiver over one port has to mean."
       (cl-pnet:close-udp-socket first)
       (cl-pnet:drain-close-callbacks))))
 
-#-win32 (test tcp-reuseport-group
+#-(or win32 windows) (test tcp-reuseport-group
   "Two listeners with :reuseport t bind one port, and a connection is
 accepted exactly once between them.
 
@@ -2729,7 +2729,7 @@ overwritten slot."
         (cl-pnet:close-udp-socket srv)
         (cl-pnet:drain-close-callbacks)))))
 
-#-win32 (test batch-receive-honours-a-slot-size
+#-(or win32 windows) (test batch-receive-honours-a-slot-size
   "RECV-DATA :BUFFER-SIZE sets how many octets one slot holds.
 
 A slot costs BUFFER-SIZE octets of foreign memory, so a server whose
@@ -2897,7 +2897,7 @@ that answers on a connection it has already closed."
 ;;; POSIX-only: Windows has no pipe(2), and the select-based puma backend
 ;;; watches SOCKETs, not CRT file descriptors.
 
-#-win32
+#-(or win32 windows)
 (defun %pipe ()
   "A pipe as (values read-fd write-fd), both non-blocking."
   (cffi:with-foreign-object (fds :int 2)
@@ -2909,13 +2909,13 @@ that answers on a connection it has already closed."
                                       :int #o4000 :int)) ; O_NONBLOCK
       (values r w))))
 
-#-win32
+#-(or win32 windows)
 (defun %fd-write (fd string)
   (let ((octets (map '(vector (unsigned-byte 8)) #'char-code string)))
     (cffi:with-pointer-to-vector-data (p octets)
       (cffi:foreign-funcall "write" :int fd :pointer p :size (length octets) :long))))
 
-#-win32
+#-(or win32 windows)
 (defun %fd-read (fd)
   "What can be read from FD now, as a string; \"\" at the end, NIL when empty."
   (cffi:with-foreign-object (buf :unsigned-char 4096)
@@ -2925,7 +2925,7 @@ that answers on a connection it has already closed."
             ((zerop n) "")
             (t nil)))))
 
-#-win32
+#-(or win32 windows)
 (defun %fd-close (fd) (cffi:foreign-funcall "close" :int fd :int))
 
 (defmacro with-guarded-loop ((&optional (seconds 10)) &body body)
@@ -3042,7 +3042,7 @@ thread, stopped after SECONDS should the test's own stop never come."
                               :initial-contents '(1 2 3))
                 read-back))))
 
-#-win32
+#-(or win32 windows)
 (test fd-watch-reads-a-pipe
   "A watched pipe's reader is called on the loop with the data, and at its end."
   (multiple-value-bind (r w) (%pipe)
@@ -3067,7 +3067,7 @@ thread, stopped after SECONDS should the test's own stop never come."
       (is (string= "hello pipe" got))
       (is-true ended))))
 
-#-win32
+#-(or win32 windows)
 (test fd-unwatch-stops-the-callbacks
   "After FD-UNWATCH nothing more is called, although the fd stays readable."
   (multiple-value-bind (r w) (%pipe)
@@ -3080,7 +3080,7 @@ thread, stopped after SECONDS should the test's own stop never come."
         (%fd-close r) (%fd-close w))
       (is (= 1 calls)))))
 
-#-win32
+#-(or win32 windows)
 (test fd-watch-writable
   "An empty pipe's write end is writable."
   (multiple-value-bind (r w) (%pipe)
@@ -3094,7 +3094,7 @@ thread, stopped after SECONDS should the test's own stop never come."
         (%fd-close r) (%fd-close w))
       (is-true writable))))
 
-#-win32
+#-(or win32 windows)
 (test fd-watch-from-another-thread
   "A watcher made by another thread while the loop runs is armed on the loop
 and calls back on the loop's thread."

@@ -544,9 +544,9 @@ through an error is not left claiming to run.")
 
 uv_fileno can fail for a handle with no socket yet; then there is nothing to
 record and nothing a caller could wrap, so NIL is fine either way."
-  (cffi:with-foreign-object (fd-ptr #+win32 :ssize #-win32 :int)
-    (when (>= (cffi:foreign-funcall "uv_fileno" :pointer handle :pointer fd-ptr #+win32 :ssize #-win32 :int) 0)
-      (let ((fd (cffi:mem-ref fd-ptr #+win32 :ssize #-win32 :int))
+  (cffi:with-foreign-object (fd-ptr #+(or win32 windows) :ssize #-(or win32 windows) :int)
+    (when (>= (cffi:foreign-funcall "uv_fileno" :pointer handle :pointer fd-ptr #+(or win32 windows) :ssize #-(or win32 windows) :int) 0)
+      (let ((fd (cffi:mem-ref fd-ptr #+(or win32 windows) :ssize #-(or win32 windows) :int))
             (addr (cffi:pointer-address handle)))
         (setf (cht-gethash fd *uv-fd-handles*) addr
               (cht-gethash addr *uv-handle-fds*) fd)
@@ -1022,10 +1022,10 @@ Split out of DO-ACCEPT/LIBUV so the drain loop stays short enough to read:
 uv-accept hands us a bare handle, and everything from keepalive to the
 connection object is per-connection wiring, not accept policy."
   ;; Enable TCP keepalive on accepted connection
-  (cffi:with-foreign-object (fd-ptr #+win32 :ssize #-win32 :int)
-    (let ((result (cffi:foreign-funcall "uv_fileno" :pointer client :pointer fd-ptr #+win32 :ssize #-win32 :int)))
+  (cffi:with-foreign-object (fd-ptr #+(or win32 windows) :ssize #-(or win32 windows) :int)
+    (let ((result (cffi:foreign-funcall "uv_fileno" :pointer client :pointer fd-ptr #+(or win32 windows) :ssize #-(or win32 windows) :int)))
       (when (>= result 0)
-        (let ((fd (cffi:mem-ref fd-ptr #+win32 :ssize #-win32 :int)))
+        (let ((fd (cffi:mem-ref fd-ptr #+(or win32 windows) :ssize #-(or win32 windows) :int)))
           (cl-pnet-sockets:set-tcp-keepalive fd)
           (cl-pnet-sockets:set-tcp-nodelay fd)
           (cl-pnet-sockets:set-tcp-quickack fd)))))
@@ -1662,7 +1662,7 @@ UV_TCP_IPV6ONLY bind flag, which sets IPV6_V6ONLY before bind for us."
     (let ((server (cffi:foreign-alloc :char :count (cl-plibuv:pnet-uv-tcp-size)))
           (adopted-fd nil))
       (cl-plibuv:uv-tcp-init (ensure-uv-loop) server)
-      (when (and reuseport #+win32 nil #-win32 t)
+      (when (and reuseport #+(or win32 windows) nil #-(or win32 windows) t)
         (multiple-value-bind (fd err)
             (%uv-adopt-reuseport-socket server bind-address
                                         cl-pnet-sockets:+sock-stream+
@@ -1673,10 +1673,10 @@ UV_TCP_IPV6ONLY bind flag, which sets IPV6_V6ONLY before bind for us."
             (return-from perform-listen-creation nil))
           (setf adopted-fd fd)))
       ;; Enable TCP keepalive on listening socket
-      (cffi:with-foreign-object (fd-ptr #+win32 :ssize #-win32 :int)
-        (let ((result (cffi:foreign-funcall "uv_fileno" :pointer server :pointer fd-ptr #+win32 :ssize #-win32 :int)))
+      (cffi:with-foreign-object (fd-ptr #+(or win32 windows) :ssize #-(or win32 windows) :int)
+        (let ((result (cffi:foreign-funcall "uv_fileno" :pointer server :pointer fd-ptr #+(or win32 windows) :ssize #-(or win32 windows) :int)))
           (when (>= result 0)
-            (let ((fd (cffi:mem-ref fd-ptr #+win32 :ssize #-win32 :int)))
+            (let ((fd (cffi:mem-ref fd-ptr #+(or win32 windows) :ssize #-(or win32 windows) :int)))
               (cl-pnet-sockets:set-tcp-keepalive fd)))))
       (let ((addr (if (eq bind-family :inet6)
                       (cl-pnet-sockets:make-sockaddr-in6 bind-address port)
@@ -1961,13 +1961,13 @@ closing, and both answer NIL here rather than a number that means nothing."
       ;; A queued-not-yet-created connection has no socket at all; answer NIL
       ;; rather than asking libuv about a null pointer.
       (when handle
-        #+win32 (when (not (zerop (cffi:foreign-funcall "uv_is_closing" :pointer handle :int)))
+        #+(or win32 windows) (when (not (zerop (cffi:foreign-funcall "uv_is_closing" :pointer handle :int)))
                   (return-from connection-fileno/libuv nil))
-        (cffi:with-foreign-object (fd-ptr #+win32 :ssize #-win32 :int)
+        (cffi:with-foreign-object (fd-ptr #+(or win32 windows) :ssize #-(or win32 windows) :int)
           (let ((result (cffi:foreign-funcall "uv_fileno" :pointer handle
-                                             :pointer fd-ptr #+win32 :ssize #-win32 :int)))
+                                             :pointer fd-ptr #+(or win32 windows) :ssize #-(or win32 windows) :int)))
             (when (>= result 0)
-              (cffi:mem-ref fd-ptr #+win32 :ssize #-win32 :int))))))))
+              (cffi:mem-ref fd-ptr #+(or win32 windows) :ssize #-(or win32 windows) :int))))))))
 
 (defun tcp-close/libuv (connection)
   (when (connection-closed connection)
@@ -2070,10 +2070,10 @@ failure (like every refused connect before it)."
       ;; Enable TCP keepalive on client connection. Pre-connect there is no
       ;; socket yet, so uv_fileno fails and this stays a no-op - same as it
       ;; ever was; preserved, not repaired.
-      (cffi:with-foreign-object (fd-ptr #+win32 :ssize #-win32 :int)
-        (let ((result (cffi:foreign-funcall "uv_fileno" :pointer client :pointer fd-ptr #+win32 :ssize #-win32 :int)))
+      (cffi:with-foreign-object (fd-ptr #+(or win32 windows) :ssize #-(or win32 windows) :int)
+        (let ((result (cffi:foreign-funcall "uv_fileno" :pointer client :pointer fd-ptr #+(or win32 windows) :ssize #-(or win32 windows) :int)))
           (when (>= result 0)
-            (let ((fd (cffi:mem-ref fd-ptr #+win32 :ssize #-win32 :int)))
+            (let ((fd (cffi:mem-ref fd-ptr #+(or win32 windows) :ssize #-(or win32 windows) :int)))
               (cl-pnet-sockets:set-tcp-keepalive fd)
               (cl-pnet-sockets:set-tcp-nodelay fd)
               (cl-pnet-sockets:set-tcp-quickack fd)))))
@@ -2373,7 +2373,7 @@ what makes fd-loop-owned-p answer the same thing on both."
   (let ((handle (cffi:foreign-alloc :char :count (cl-plibuv:pnet-uv-udp-size)))
         (adopted-fd nil))
     (cl-plibuv:uv-udp-init (ensure-uv-loop) handle)
-    (when (and reuseport #+win32 nil #-win32 t)
+    (when (and reuseport #+(or win32 windows) nil #-(or win32 windows) t)
       (multiple-value-bind (fd err)
           (%uv-adopt-reuseport-socket handle address cl-pnet-sockets:+sock-dgram+
                                       cl-pnet-sockets:+ipproto-udp+

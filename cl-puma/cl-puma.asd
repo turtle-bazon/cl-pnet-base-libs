@@ -14,5 +14,5 @@
                              (:file "bsd"
                                     :if-feature (:or :darwin :bsd :freebsd :netbsd :openbsd))
                              (:file "windows"
-                                    :if-feature (:or :win32 :mswindows :mingw32 :mingw64))))))
+                                    :if-feature (:or :win32 :windows :mswindows :mingw32 :mingw64))))))
  

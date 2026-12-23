@@ -1,7 +1,7 @@
 (in-package #:cl-pnet-sockets)
 
 ;;; libc bindings for POSIX sockets
-#+win32
+#+(or win32 windows)
 (progn
   ;; ws2_32 SOCKET is UINT_PTR - 64 bits on x64 - not a 32-bit int.  Every
   ;; fd-shaped parameter and result crosses the FFI as PNET-SOCKET: :int on
@@ -9,15 +9,15 @@
   ;; a type, a live socket handle read as :ssize by the libuv layer hit an
   ;; :int parameter and the whole listen died on a type error.
   (cffi:defctype pnet-socket
-    #+(or x86-64 x86_64 amd64 64-bit x64 win64 arm64 aarch64) :unsigned-long-long
-    #-(or x86-64 x86_64 amd64 64-bit x64 win64 arm64 aarch64) :unsigned-int))
-#-win32
+    #+(or x86-64 x86_64 amd64 64-bit 64-bit-target x64 win64 arm64 aarch64) :unsigned-long-long
+    #-(or x86-64 x86_64 amd64 64-bit 64-bit-target x64 win64 arm64 aarch64) :unsigned-int))
+#-(or win32 windows)
 (progn
   (cffi:defctype pnet-socket :int))
 
-#+win32
+#+(or win32 windows)
 (defconstant +invalid-socket+ #xFFFFFFFFFFFFFFFF)
-#-win32
+#-(or win32 windows)
 (defconstant +invalid-socket+ -1)
 
 (defun socket-valid-p (fd)
@@ -30,7 +30,7 @@ POSIX reports -1."
   (and (integerp fd)
        (/= fd +invalid-socket+)
        (>= fd 0)))
-#-win32
+#-(or win32 windows)
 (progn
   (define-foreign-library libc
     (:freebsd "libc.so.7")
@@ -40,7 +40,7 @@ POSIX reports -1."
     (t (:default "libc")))
   (use-foreign-library libc))
 
-#+win32
+#+(or win32 windows)
 (progn
   (define-foreign-library ws2-32
     (:windows "ws2_32.dll"))
@@ -61,7 +61,7 @@ POSIX reports -1."
 #+(or linux) (defconstant +af-inet6+ 10)
 #+(or freebsd netbsd openbsd dragonfly) (defconstant +af-inet6+ 28)
 #+darwin (defconstant +af-inet6+ 30)
-#+win32 (defconstant +af-inet6+ 23)
+#+(or win32 windows) (defconstant +af-inet6+ 23)
 (defconstant +af-unix+ 1)
 (defconstant +sock-stream+ 1)
 (defconstant +sock-dgram+ 2)
@@ -95,8 +95,8 @@ POSIX reports -1."
   (addr :pointer)
   (len :unsigned-int))
 
-#+win32 (defcfun ("closesocket" c-close) :int (fd pnet-socket))
-#-win32 (defcfun ("close" c-close) :int (fd pnet-socket))
+#+(or win32 windows) (defcfun ("closesocket" c-close) :int (fd pnet-socket))
+#-(or win32 windows) (defcfun ("close" c-close) :int (fd pnet-socket))
 
 ;; SHUT-WR is 1 on both POSIX (SHUT_WR) and Winsock (SD_SEND), so a caller
 ;; can half-close without knowing which platform it is on.
@@ -111,21 +111,21 @@ POSIX reports -1."
   (flags :int))
 
 ;; READ works on pipes, terminals and files, where RECV answers ENOTSOCK.
-#-win32 (defcfun ("read" c-read) :long
+#-(or win32 windows) (defcfun ("read" c-read) :long
   (fd :int)
   (buf :pointer)
   (len :size))
-#+win32 (defcfun ("_read" c-read) :int
+#+(or win32 windows) (defcfun ("_read" c-read) :int
   (fd :int)
   (buf :pointer)
   (len :unsigned-int))
 
 ;; WRITE works on pipes, terminals and files, where SEND answers ENOTSOCK.
-#-win32 (defcfun ("write" c-write) :long
+#-(or win32 windows) (defcfun ("write" c-write) :long
   (fd :int)
   (buf :pointer)
   (len :size))
-#+win32 (defcfun ("_write" c-write) :int
+#+(or win32 windows) (defcfun ("_write" c-write) :int
   (fd :int)
   (buf :pointer)
   (len :unsigned-int))
@@ -349,7 +349,7 @@ caller did not look at."
   (addrlen :pointer))
 
 
-#+win32 (progn
+#+(or win32 windows) (progn
           (defcfun ("FormatMessageA" c-format-message) :uint32
             (dwFlags :uint32)
             (lpSource :pointer)
@@ -370,11 +370,11 @@ caller did not look at."
                     (format nil "WSA error ~D" errnum)
                     (let ((s (cffi:foreign-string-to-lisp buf)))
                       (string-right-trim '(#\Return #\Newline #\Space) s)))))))
-#-win32 (defcfun ("strerror" c-strerror) :string
+#-(or win32 windows) (defcfun ("strerror" c-strerror) :string
           (errnum :int))
 
-#+win32 (defcfun ("WSAGetLastError" c-errno) :int)
-#-win32 (progn
+#+(or win32 windows) (defcfun ("WSAGetLastError" c-errno) :int)
+#-(or win32 windows) (progn
           #+linux (defcfun ("__errno_location" c-errno-location) :pointer)
           #+(or darwin freebsd netbsd openbsd dragonfly) (defcfun ("__error" c-errno-location) :pointer)
           (defun c-errno ()
@@ -389,9 +389,9 @@ caller did not look at."
 ;; close that waits for it never completes.
 #+linux
 (defconstant +eagain+ 11)
-#+win32
+#+(or win32 windows)
 (defconstant +eagain+ 10035)
-#-(or linux win32)
+#-(or linux win32 windows)
 (defconstant +eagain+ 35)
 (defcfun ("htons" htons) :unsigned-short
   (hostshort :unsigned-short))
@@ -406,7 +406,7 @@ caller did not look at."
 (defcfun ("inet_ntop" c-inet-ntop) :pointer (af :int) (src :pointer) (dst :pointer) (size :unsigned-int))
 
 ;;; sockaddr_in struct
-#+(or linux win32 darwin)
+#+(or linux win32 windows darwin)
 (cffi:defcstruct sockaddr-in
   (sin-family :unsigned-short)
   (sin-port :unsigned-short)
@@ -425,7 +425,7 @@ caller did not look at."
 ;;; before sun_family, so the family is one byte there and two on Linux -
 ;;; but sun_path starts at offset two in both, which is what the helper
 ;;; below relies on.
-#+(or linux win32)
+#+(or linux win32 windows)
 (cffi:defcstruct sockaddr-un
   (sun-family :unsigned-short)
   (sun-path :char :count 108))
@@ -437,7 +437,7 @@ caller did not look at."
   (sun-path :char :count 104))
 
 ;;; sockaddr_in6 struct (for IPv6)
-#+(or linux win32 darwin)
+#+(or linux win32 windows darwin)
 (cffi:defcstruct sockaddr-in6
   (sin6-family :unsigned-short)
   (sin6-port :unsigned-short)
@@ -461,36 +461,36 @@ caller did not look at."
 #+(or linux) (defconstant +o-nonblock+ 2048)
 #+(or freebsd netbsd openbsd dragonfly) (defconstant +o-nonblock+ 4)
 #+darwin (defconstant +o-nonblock+ 4)
-#+win32 (defconstant +o-nonblock+ 0)
+#+(or win32 windows) (defconstant +o-nonblock+ 0)
 
 ;;; MSG_NOSIGNAL to prevent SIGPIPE on broken connections
-#+win32 (defvar +msg-nosignal+ 0)
+#+(or win32 windows) (defvar +msg-nosignal+ 0)
 #+(or freebsd netbsd openbsd dragonfly) (defvar +msg-nosignal+ 0)
-#-(or win32 freebsd netbsd openbsd dragonfly) (defvar +msg-nosignal+ #x4000)
+#-(or win32 windows freebsd netbsd openbsd dragonfly) (defvar +msg-nosignal+ #x4000)
 ;;; MSG_DONTWAIT for non-blocking I/O without setting socket flags
-#+win32 (defvar +msg-dontwait+ 0)
+#+(or win32 windows) (defvar +msg-dontwait+ 0)
 #+(or freebsd netbsd openbsd dragonfly) (defvar +msg-dontwait+ #x80)
-#-(or win32 freebsd netbsd openbsd dragonfly) (defvar +msg-dontwait+ #x40)
+#-(or win32 windows freebsd netbsd openbsd dragonfly) (defvar +msg-dontwait+ #x40)
 ;;; MSG_PEEK to peek at data without consuming it
-#+win32 (defvar +msg-peek+ 2)
-#-win32 (defvar +msg-peek+ #x02)
+#+(or win32 windows) (defvar +msg-peek+ 2)
+#-(or win32 windows) (defvar +msg-peek+ #x02)
 
 (defconstant +ipproto-ip+ 0)
 (defconstant +ip-tos+ 1)
 
 ;;; TCP keepalive constants
-#+win32 (defconstant +sol-socket+ #xFFFF)
+#+(or win32 windows) (defconstant +sol-socket+ #xFFFF)
 #+(or freebsd netbsd openbsd dragonfly darwin) (defconstant +sol-socket+ #xFFFF)
-#-(or win32 freebsd netbsd openbsd dragonfly darwin) (defconstant +sol-socket+ 1)
-#+win32 (defconstant +so-keepalive+ 8)
+#-(or win32 windows freebsd netbsd openbsd dragonfly darwin) (defconstant +sol-socket+ 1)
+#+(or win32 windows) (defconstant +so-keepalive+ 8)
 #+(or freebsd netbsd openbsd dragonfly) (defconstant +so-keepalive+ 8)
-#-(or win32 freebsd netbsd openbsd dragonfly) (defconstant +so-keepalive+ 9)
-#+win32 (defconstant +so-rcvtimeo+ #x1006)   ; SO_RCVTIMEO
+#-(or win32 windows freebsd netbsd openbsd dragonfly) (defconstant +so-keepalive+ 9)
+#+(or win32 windows) (defconstant +so-rcvtimeo+ #x1006)   ; SO_RCVTIMEO
 #+(or freebsd netbsd openbsd dragonfly) (defconstant +so-rcvtimeo+ #x1006)   ; SO_RCVTIMEO
-#-(or win32 freebsd netbsd openbsd dragonfly) (defconstant +so-rcvtimeo+ 20)   ; SO_RCVTIMEO: stop a read that nothing will answer
-#+win32 (defconstant +so-sndtimeo+ #x1005)   ; SO_SNDTIMEO
+#-(or win32 windows freebsd netbsd openbsd dragonfly) (defconstant +so-rcvtimeo+ 20)   ; SO_RCVTIMEO: stop a read that nothing will answer
+#+(or win32 windows) (defconstant +so-sndtimeo+ #x1005)   ; SO_SNDTIMEO
 #+(or freebsd netbsd openbsd dragonfly) (defconstant +so-sndtimeo+ #x1005)   ; SO_SNDTIMEO
-#-(or win32 freebsd netbsd openbsd dragonfly) (defconstant +so-sndtimeo+ 21)   ; SO_SNDTIMEO
+#-(or win32 windows freebsd netbsd openbsd dragonfly) (defconstant +so-sndtimeo+ 21)   ; SO_SNDTIMEO
 
 ;;; Send/receive buffer sizes. Larger buffers reduce syscall frequency on
 ;;; busy connections; the kernel doubles the requested value on Linux for
@@ -499,7 +499,7 @@ caller did not look at."
 (progn
   (defconstant +so-sndbuf+ 7)
   (defconstant +so-rcvbuf+ 8))
-#+(or win32 freebsd netbsd openbsd dragonfly darwin)
+#+(or win32 windows freebsd netbsd openbsd dragonfly darwin)
 (progn
   (defconstant +so-sndbuf+ #x1001)
   (defconstant +so-rcvbuf+ #x1002))
@@ -512,15 +512,15 @@ caller did not look at."
 ;;; BSDs had it for decades, balancing per socket in the kernel hash.
 #+linux
 (defconstant +so-reuseaddr+ 2)
-#+win32
+#+(or win32 windows)
 (defconstant +so-reuseaddr+ 4)
-#-(or linux win32)
+#-(or linux win32 windows)
 (defconstant +so-reuseaddr+ 4)
 #+linux
 (defconstant +so-reuseport+ 15)
-#+win32
+#+(or win32 windows)
 (defconstant +so-reuseport+ 0)
-#-(or linux win32)
+#-(or linux win32 windows)
 (defconstant +so-reuseport+ #x0200)
 
 ;;; IPV6_V6ONLY decides whether an AF_INET6 wildcard listener also accepts
@@ -575,11 +575,11 @@ that is a delayed-ACK stall, not a fast one.")
   "Darwin's TCP_KEEPALIVE: the idle timeout, but in milliseconds.")
 
 ;;; fcntl
-#-win32 (defcfun ("fcntl" c-fcntl) :int
+#-(or win32 windows) (defcfun ("fcntl" c-fcntl) :int
   (fd pnet-socket)
   (cmd :int)
   (arg :int))
-#+win32 (defun c-fcntl (fd cmd arg)
+#+(or win32 windows) (defun c-fcntl (fd cmd arg)
   (declare (ignore fd cmd arg))
   -1)
 
@@ -687,11 +687,11 @@ data. Saves an accept + close cycle on connections that never send.")
 (defconstant +seek-end+ 2)
 
 ;;; Helper to set non-blocking
-#+win32 (defun set-nonblocking (fd)
+#+(or win32 windows) (defun set-nonblocking (fd)
   (cffi:with-foreign-object (mode :int)
     (setf (cffi:mem-ref mode :int) 1)
     (cffi:foreign-funcall "ioctlsocket" pnet-socket fd :unsigned-int #x8004667E :pointer mode :int)))
-#-win32 (defun set-nonblocking (fd)
+#-(or win32 windows) (defun set-nonblocking (fd)
   (let ((flags (c-fcntl fd +f-getfl+ 0)))
     (c-fcntl fd +f-setfl+ (logior flags +o-nonblock+))))
 
@@ -830,7 +830,7 @@ function has already closed it."
         (c-close fd)
         (error condition)))))
 
-#-win32 (defcfun ("umask" c-umask) :unsigned-int (mask :unsigned-int))
+#-(or win32 windows) (defcfun ("umask" c-umask) :unsigned-int (mask :unsigned-int))
 
 ;;; ---- TCP connect with an optional bound source ----
 ;;;
@@ -848,7 +848,7 @@ address refuses the connection instead of binding 255.255.255.255."
        (cffi:with-foreign-object (buffer :unsigned-char 4)
          (= 1 (c-inet-pton +af-inet+ address buffer)))))
 
-#-win32
+#-(or win32 windows)
 (cffi:defcstruct ifaddrs
   (ifa-next :pointer)
   (ifa-name :pointer)
@@ -858,12 +858,12 @@ address refuses the connection instead of binding 255.255.255.255."
   (ifa-ifu :pointer)
   (ifa-data :pointer))
 
-#-win32
+#-(or win32 windows)
 (defcfun ("getifaddrs" c-getifaddrs) :int (ifap :pointer))
-#-win32
+#-(or win32 windows)
 (defcfun ("freeifaddrs" c-freeifaddrs) :void (ifa :pointer))
 
-#-win32
+#-(or win32 windows)
 (defun %ipv6-unsuitable-source-p (addr)
   "T for an IPv6 address that OpenSSH avoids on the first pass:
 loopback or link-local."
@@ -877,7 +877,7 @@ loopback or link-local."
                (= (logand (cffi:mem-aref bytes :unsigned-char 1) #xc0)
                   #x80))))))
 
-#-win32
+#-(or win32 windows)
 (defun interface-bind-address (interface ipv6)
   "The address to bind for INTERFACE, in IPV6's family, as (VALUES TEXT ERRNO).
 
@@ -924,7 +924,7 @@ closed rather than connecting unbound."
                  (values nil 19)))       ; ENODEV: no usable address
         (c-freeifaddrs first)))))
 
-#+win32
+#+(or win32 windows)
 (defun interface-bind-address (interface ipv6)
   (declare (ignore interface ipv6))
   (values nil 95))                       ; EOPNOTSUPP
@@ -1006,7 +1006,7 @@ while the socket file is created, so its mode is #o777 less MASK."
       ;; missing file is the ordinary case.
       (ignore-errors (delete-file path)))
     (handler-case
-        (let (#-win32 (saved-mask (and mask (c-umask mask))))
+        (let (#-(or win32 windows) (saved-mask (and mask (c-umask mask))))
           (unwind-protect
                (multiple-value-bind (address length) (make-sockaddr-un path)
                  (unwind-protect
@@ -1014,7 +1014,7 @@ while the socket file is created, so its mode is #o777 less MASK."
                         (error "cannot bind ~A: ~A"
                                path (c-strerror (c-errno))))
                    (cffi:foreign-free address)))
-            #-win32 (when mask (c-umask saved-mask))))
+            #-(or win32 windows) (when mask (c-umask saved-mask))))
       (error (condition)
         (c-close fd)
         (error condition)))
@@ -1041,7 +1041,7 @@ while the socket file is created, so its mode is #o777 less MASK."
 ;;; Each send carries one dummy byte so a plain receive returns a whole
 ;;; message, as OpenSSH's mm_send_fd does.
 
-#-win32
+#-(or win32 windows)
 (defconstant +scm-rights+ 1)
 
 ;; glibc types cmsg_len as size_t; the BSDs use socklen_t.  Both layout the
@@ -1075,27 +1075,27 @@ while the socket file is created, so its mode is #o777 less MASK."
 (defun (setf %cmsg-length) (value pointer)
   (setf (cffi:foreign-slot-value pointer '(:struct cmsghdr) 'cmsg-len) value))
 
-#-win32 (defcfun ("sendmsg" c-sendmsg) :long
+#-(or win32 windows) (defcfun ("sendmsg" c-sendmsg) :long
   (fd pnet-socket)
   (msg :pointer)
   (flags :int))
-#-win32 (defcfun ("recvmsg" c-recvmsg) :long
+#-(or win32 windows) (defcfun ("recvmsg" c-recvmsg) :long
   (fd pnet-socket)
   (msg :pointer)
   (flags :int))
-#+win32 (defun c-sendmsg (fd msg flags)
+#+(or win32 windows) (defun c-sendmsg (fd msg flags)
   (declare (ignore fd msg flags)) -1)
-#+win32 (defun c-recvmsg (fd msg flags)
+#+(or win32 windows) (defun c-recvmsg (fd msg flags)
   (declare (ignore fd msg flags)) -1)
 
-#-win32
+#-(or win32 windows)
 (defcfun ("socketpair" c-socketpair) :int
   (domain :int)
   (type :int)
   (protocol :int)
   (sv :pointer))
 
-#-win32
+#-(or win32 windows)
 (defun make-socketpair (&key (type +sock-stream+))
   "A connected pair of Unix-domain sockets as (VALUES FIRST SECOND).
 
@@ -1108,12 +1108,12 @@ kernel refused."
                 (cffi:mem-aref sv :int 1))
         (values nil (c-errno)))))
 
-#+win32
+#+(or win32 windows)
 (defun make-socketpair (&key (type +sock-stream+))
   (declare (ignore type))
   (error "socketpair is not supported on this platform"))
 
-#-win32
+#-(or win32 windows)
 (defun send-fd (socket fd)
   "Hand FD to the peer of the Unix SOCKET; T when the kernel took it.
 
@@ -1151,7 +1151,7 @@ caller keeps ownership: the kernel duplicates the descriptor into the peer."
             ((eql (c-errno) 4))         ; EINTR
             (t (return nil))))))))
 
-#-win32
+#-(or win32 windows)
 (defun receive-fd (socket &key (block nil))
   "Take one descriptor off the Unix SOCKET.
 Returns (VALUES FD ERRNO): FD when a message arrived, NIL with ERRNO 11 when
@@ -1203,11 +1203,11 @@ read that expects packet framing until the descriptor has been taken."
                         0))
               (values nil 0)))))))
 
-#+win32
+#+(or win32 windows)
 (defun send-fd (socket fd)
   (declare (ignore socket fd))
   (error "passing descriptors over a socket is not supported on this platform"))
-#+win32
+#+(or win32 windows)
 (defun receive-fd (socket &key block)
   (declare (ignore socket block))
   (error "passing descriptors over a socket is not supported on this platform"))
@@ -1216,12 +1216,12 @@ read that expects packet framing until the descriptor has been taken."
 ;;; idle-sec: seconds before first keepalive probe
 ;;; interval-sec: seconds between probes
 ;;; max-probes: number of unacknowledged probes before dropping connection
-#+win32 (defun set-tcp-keepalive (fd &key (idle-sec 60) (interval-sec 10) (max-probes 6))
+#+(or win32 windows) (defun set-tcp-keepalive (fd &key (idle-sec 60) (interval-sec 10) (max-probes 6))
   (declare (ignore idle-sec interval-sec max-probes))
   (cffi:with-foreign-object (optval :int)
     (setf (cffi:mem-ref optval :int) 1)
     (c-setsockopt fd +sol-socket+ +so-keepalive+ optval (cffi:foreign-type-size :int))))
-#-win32 (defun set-tcp-keepalive (fd &key (idle-sec 60) (interval-sec 10) (max-probes 6))
+#-(or win32 windows) (defun set-tcp-keepalive (fd &key (idle-sec 60) (interval-sec 10) (max-probes 6))
   (declare (ignorable idle-sec interval-sec max-probes))
   (cffi:with-foreign-object (optval :int)
     (setf (cffi:mem-ref optval :int) 1)
@@ -1256,11 +1256,11 @@ EADDRINUSE."
     (setf (cffi:mem-ref optval :int) value)
     (zerop (c-setsockopt fd level option optval (cffi:foreign-type-size :int)))))
 
-#+win32 (defun close-open-fd (fd)
+#+(or win32 windows) (defun close-open-fd (fd)
   (when (socket-valid-p fd)
     (ignore-errors (c-close fd)))
   nil)
-#-win32 (defun close-open-fd (fd)
+#-(or win32 windows) (defun close-open-fd (fd)
   "Close FD if it is still open, and do nothing when it is not.
 
 For the libuv adoption paths, where a bind refusal may or may not have
@@ -1356,7 +1356,7 @@ literal or a bare hostname, so its presence is the whole test."
 
 (defun sockaddr-family (ptr)
   "The sin_family / sin6_family of the sockaddr at PTR."
-  #+(or linux win32 darwin)
+  #+(or linux win32 windows darwin)
   (cffi:mem-ref ptr :unsigned-short)
   #+(or freebsd netbsd openbsd dragonfly)
   (cffi:mem-ref ptr :unsigned-char 1))
@@ -1405,18 +1405,18 @@ family. The caller frees the pointer."
 ;;; struct addrinfo puts ai_canonname before ai_addr on the BSDs and after
 ;;; it on Linux, so the slot order is the whole platform difference.  Windows
 ;;; uses the BSD order but SIZE_T for ai_addrlen.
-#+win32
+#+(or win32 windows)
 (cffi:defcstruct addrinfo
   (ai-flags :int)
   (ai-family :int)
   (ai-socktype :int)
   (ai-protocol :int)
-  (ai-addrlen #+64-bit :unsigned-long-long #-64-bit :unsigned-int)
+  (ai-addrlen #+(or 64-bit 64-bit-target) :unsigned-long-long #-(or 64-bit 64-bit-target) :unsigned-int)
   (ai-canonname :pointer)
   (ai-addr :pointer)
   (ai-next :pointer))
 
-#+(and (not win32) (or darwin freebsd netbsd openbsd dragonfly))
+#+(and (not win32) (not windows) (or darwin freebsd netbsd openbsd dragonfly))
 (cffi:defcstruct addrinfo
   (ai-flags :int)
   (ai-family :int)
@@ -1427,7 +1427,7 @@ family. The caller frees the pointer."
   (ai-addr :pointer)
   (ai-next :pointer))
 
-#+(and (not win32) (not (or darwin freebsd netbsd openbsd dragonfly)))
+#+(and (not win32) (not windows) (not (or darwin freebsd netbsd openbsd dragonfly)))
 (cffi:defcstruct addrinfo
   (ai-flags :int)
   (ai-family :int)

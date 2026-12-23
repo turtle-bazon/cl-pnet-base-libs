@@ -1,7 +1,7 @@
 (in-package #:cl-plibuv)
 
-#+win32 (cffi:defctype size-t :unsigned-long-long)
-#-win32 (cffi:defctype size-t :unsigned-long)
+#+(or win32 windows) (cffi:defctype size-t :unsigned-long-long)
+#-(or win32 windows) (cffi:defctype size-t :unsigned-long)
 
 (define-foreign-library libuv
   (:unix "libuv.so.1")
@@ -60,10 +60,10 @@
 ;;; uv_buf_t layout: { char* base (offset 0); size_t len (offset of size_t) }
 ;;; This is the same on Linux and macOS.
 (defun pnet-uv-buf-init (buf base len)
-  #+win32 (progn
+  #+(or win32 windows) (progn
             (setf (cffi:mem-ref buf :unsigned-int 0) len)
             (setf (cffi:mem-ref buf :pointer 8) base))
-  #-win32 (progn
+  #-(or win32 windows) (progn
             (setf (cffi:mem-ref buf :pointer 0) base)
             (let ((size-t-offset (cffi:foreign-type-size 'size-t)))
               (setf (cffi:mem-ref buf 'size-t size-t-offset) len))))
