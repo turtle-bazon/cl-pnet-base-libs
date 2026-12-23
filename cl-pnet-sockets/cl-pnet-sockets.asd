@@ -8,4 +8,5 @@
   :components ((:module "src"
                 :serial t
                 :components ((:file "packages")
+                             (:file "ecl-cffi-pointer")
                              (:file "sockets")))))
