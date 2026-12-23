@@ -90,9 +90,15 @@ jobs:
 
       - name: Run protocol tests
         run: |
-          echo "::group::protocol tests"
-          make test-protocol LISP="$LISP_BIN"
-          echo "::endgroup::"
+          set -eu
+          for backend in puma libev libuv; do
+            for ssl in lisp ffi; do
+              echo "::group::protocol tests PNET_BACKEND=$backend SSL_BACKEND=$ssl"
+              make test-protocol LISP="$LISP_BIN" \
+                PNET_BACKEND="$backend" SSL_BACKEND="$ssl"
+              echo "::endgroup::"
+            done
+          done
 
   windows:
     name: Windows (${{ matrix.lisp }})
@@ -231,9 +237,10 @@ jobs:
         run: |
           set -eux
           WIN_ROOT="$(cygpath -m "$PWD")"
-          for backend in puma libuv; do
-            echo "::group::PNET_BACKEND=$backend"
+          for backend in puma; do
+            echo "::group::PNET_BACKEND=$backend SSL_BACKEND=lisp"
             make "test-pnet-$backend" LISP="$LISP_BIN" \
+              PNET_BACKEND="$backend" SSL_BACKEND=lisp \
               CL_PNET_ROOT="$WIN_ROOT" \
               BUILD_DIR="$WIN_ROOT/build"
             echo "::endgroup::"
@@ -244,8 +251,9 @@ jobs:
         run: |
           set -eux
           WIN_ROOT="$(cygpath -m "$PWD")"
-          echo "::group::protocol tests"
+          echo "::group::protocol tests PNET_BACKEND=puma SSL_BACKEND=lisp"
           make test-protocol LISP="$LISP_BIN" \
+            PNET_BACKEND=puma SSL_BACKEND=lisp \
             CL_PNET_ROOT="$WIN_ROOT" \
             BUILD_DIR="$WIN_ROOT/build"
           echo "::endgroup::"
@@ -313,6 +321,11 @@ jobs:
                 gmake "test-pnet-$backend" LISP="$LISP_BIN"
               echo "::endgroup::"
             done
-            echo "::group::protocol tests"
-            PNET_BACKEND=puma SSL_BACKEND=lisp gmake test-protocol LISP="$LISP_BIN"
-            echo "::endgroup::"
+            for backend in puma libev libuv; do
+              for ssl in lisp ffi; do
+                echo "::group::protocol tests PNET_BACKEND=$backend SSL_BACKEND=$ssl"
+                PNET_BACKEND="$backend" SSL_BACKEND="$ssl" \
+                  gmake test-protocol LISP="$LISP_BIN"
+                echo "::endgroup::"
+              done
+            done

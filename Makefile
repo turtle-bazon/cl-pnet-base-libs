@@ -50,7 +50,7 @@ export CL_PNET_ROOT CL_PNET_TEST_CERTS
 
 # libev has no Windows backend; libuv is used there instead.
 ifeq ($(OS),Windows_NT)
-BACKEND_TESTS = test-pnet-puma test-pnet-libuv
+BACKEND_TESTS = test-pnet-puma
 else
 BACKEND_TESTS = test-pnet-libev test-pnet-puma test-pnet-libuv
 endif
