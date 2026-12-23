@@ -417,27 +417,46 @@ largest datagram the socket will receive.")
   "Lay out COUNT receive slots of BUFFER-SIZE octets each."
   (let* ((msgs (make-array count))
          (buffers (make-array count))
-         (msgvec (cffi:foreign-alloc
-                  :char :count (* count (cffi:foreign-type-size
-                                         '(:struct cl-pnet-sockets:mmsghdr)))))
-         (iovecs (cffi:foreign-alloc
-                  :char :count (* count (cffi:foreign-type-size
-                                         '(:struct cl-pnet-sockets:iovec)))))
-         (peers (cffi:foreign-alloc
-                 :char :count (* count cl-pnet-sockets:+sockaddr-in6-size+))))
-    (dotimes (i count)
-      (let ((buffer (make-recv-buffer buffer-size))
-            (msg (cffi:mem-aptr msgvec '(:struct cl-pnet-sockets:mmsghdr) i)))
-        (setf (aref msgs i) msg
-              (aref buffers i) buffer)
-        (cl-pnet-sockets:mmsg-set-recv
-         msg
-         (cffi:mem-aptr iovecs '(:struct cl-pnet-sockets:iovec) i)
-         (recv-buffer-ptr buffer) buffer-size
-         (cffi:mem-aptr peers '(:struct cl-pnet-sockets:sockaddr-in6) i))))
-    (%make-udp-recv-batch :count count :buffer-size buffer-size
-                          :msgs msgs :buffers buffers
-                          :msgvec msgvec :iovecs iovecs :peers peers)))
+         (msgvec nil)
+         (iovecs nil)
+         (peers nil)
+         (complete nil))
+    ;; Until COMPLETE is set this function owns everything it has allocated,
+    ;; so a failure part way through setup - a failed foreign allocation or a
+    ;; pointer conversion - does not leak the entries made before it.
+    (unwind-protect
+         (progn
+           (setf msgvec (cffi:foreign-alloc
+                         :char :count (* count (cffi:foreign-type-size
+                                                '(:struct cl-pnet-sockets:mmsghdr))))
+                 iovecs (cffi:foreign-alloc
+                         :char :count (* count (cffi:foreign-type-size
+                                                '(:struct cl-pnet-sockets:iovec))))
+                 peers (cffi:foreign-alloc
+                        :char :count (* count cl-pnet-sockets:+sockaddr-in6-size+)))
+           (dotimes (i count)
+             (let ((buffer (make-recv-buffer buffer-size)))
+               (setf (aref buffers i) buffer)
+               (let ((msg (cffi:mem-aptr msgvec
+                                         '(:struct cl-pnet-sockets:mmsghdr) i)))
+                 (setf (aref msgs i) msg)
+                 (cl-pnet-sockets:mmsg-set-recv
+                  msg
+                  (cffi:mem-aptr iovecs '(:struct cl-pnet-sockets:iovec) i)
+                  (recv-buffer-ptr buffer) buffer-size
+                  (cffi:mem-aptr peers
+                                 '(:struct cl-pnet-sockets:sockaddr-in6) i)))))
+           (prog1 (%make-udp-recv-batch :count count :buffer-size buffer-size
+                                        :msgs msgs :buffers buffers
+                                        :msgvec msgvec :iovecs iovecs :peers peers)
+             (setf complete t)))
+      (unless complete
+        (dotimes (i count)
+          (let ((buffer (aref buffers i)))
+            (when buffer (free-recv-buffer buffer))))
+        (when msgvec (cffi:foreign-free msgvec))
+        (when iovecs (cffi:foreign-free iovecs))
+        (when peers (cffi:foreign-free peers))))))
 
 (defun free-udp-recv-batch (batch)
   "Release BATCH's storage. NIL passes through, like FREE-RECV-BUFFER."
