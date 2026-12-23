@@ -107,7 +107,7 @@ jobs:
           - lisp: ccl
             msys_packages: make openssl mingw-w64-x86_64-libuv
           - lisp: ecl
-            msys_packages: make openssl mingw-w64-x86_64-libuv mingw-w64-x86_64-gcc mingw-w64-x86_64-gmp mingw-w64-x86_64-libffi
+            msys_packages: make openssl mingw-w64-x86_64-libuv mingw-w64-x86_64-gcc mingw-w64-x86_64-gmp mingw-w64-x86_64-libffi unzip coreutils
     env:
       PNET_BACKEND: puma
       SSL_BACKEND: lisp
@@ -169,28 +169,23 @@ jobs:
           Add-Content -Path $env:GITHUB_ENV -Value "LISP_BIN=$bin"
           Add-Content -Path $env:GITHUB_ENV -Value "CCL_DEFAULT_DIRECTORY=$cclDir"
 
-      - name: Build ECL
+      - name: Install prebuilt ECL
         if: matrix.lisp == 'ecl'
         shell: msys2 {0}
         run: |
           set -eux
           WORK="$(cygpath -u "$RUNNER_TEMP")"
-          WORK_WIN="$(cygpath -m "$RUNNER_TEMP")"
-          # ECL 26.3.27 and newer compile with GCC 15's default C23 mode.
+          # Prebuilt by turtle-bazon/ecl-windows-build.
           ECL_VERSION=26.5.5
-          ECL_PREFIX="$WORK_WIN/ecl-$ECL_VERSION-install"
-          curl -fsSL "https://ecl.common-lisp.dev/static/files/release/ecl-$ECL_VERSION.tgz" \
-            -o "$WORK/ecl-$ECL_VERSION.tgz"
-          tar xzf "$WORK/ecl-$ECL_VERSION.tgz" -C "$WORK"
-          mkdir -p "$WORK/ecl-$ECL_VERSION-install"
-          cd "$WORK/ecl-$ECL_VERSION"
-          ./configure --prefix="$ECL_PREFIX" --enable-manual=no \
-            --enable-gmp=system --with-gmp-prefix=/mingw64 \
-            --with-dffi=system --with-libffi-prefix=/mingw64 \
-            --enable-boehm=included --enable-libatomic=included
-          make -j"$(nproc)"
-          make install
-          echo "LISP_BIN=$WORK/ecl-$ECL_VERSION-install/ecl.exe" >> "$GITHUB_ENV"
+          ECL_ZIP="ecl-$ECL_VERSION-win64.zip"
+          ECL_URL="https://github.com/turtle-bazon/ecl-windows-build/releases/download/v$ECL_VERSION/$ECL_ZIP"
+          curl -fsSL "$ECL_URL" -o "$WORK/$ECL_ZIP"
+          curl -fsSL "$ECL_URL.sha256" -o "$WORK/$ECL_ZIP.sha256"
+          (cd "$WORK" && sha256sum -c "$ECL_ZIP.sha256")
+          rm -rf "$WORK/ecl-$ECL_VERSION"
+          unzip -q "$WORK/$ECL_ZIP" -d "$WORK"
+          test -f "$WORK/ecl-$ECL_VERSION/ecl.exe"
+          echo "LISP_BIN=$WORK/ecl-$ECL_VERSION/ecl.exe" >> "$GITHUB_ENV"
 
       - name: Install Quicklisp and bazon-public dist
         shell: msys2 {0}
