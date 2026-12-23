@@ -209,6 +209,10 @@ ClientHello is retransmitted instead of stalling the handshake."
   ;; version would need that version's own salt (RFC 9369 for v2), so
   ;; version negotiation can only ever confirm v1 for this stack.
   (quic-clear-space-sent conn :initial)
+  ;; Remember the server DCID for Initial-space packets separately from the
+  ;; connection DCID, which later rotates to a server-issued CID. Initial
+  ;; packets must keep addressing the server by the CID it chose for us.
+  (setf (quic-connection-initial-peer-dcid conn) (bytes->quic-cid dcid-bytes))
   (let* ((token (or (quic-connection-retry-token conn) #()))
          (pn (quic-next-initial-pn conn))
          (frame (quic-crypto-frame 0 ch-bytes))
@@ -223,14 +227,20 @@ ClientHello is retransmitted instead of stalling the handshake."
     pkt))
 
 (defun quic-client-build-initial-ack-bytes (conn ack-frame)
-  "Build an ACK-only Initial packet from the client to the server."
-  (let* ((dcid (quic-cid->bytes (quic-connection-dcid conn)))
+  "Build an ACK-only Initial packet from the client to the server.
+The server DCID comes from the handshake peer, not the rotating connection
+DCID, and a Retry token travels in every Initial the client sends after
+Retry (RFC 9000 section 17.2.2)."
+  (let* ((dcid (quic-cid->bytes (or (quic-connection-initial-peer-dcid conn)
+                                    (quic-connection-dcid conn))))
          (scid (quic-cid->bytes (quic-connection-scid conn)))
          (key-dcid (quic-cid->bytes (quic-initial-key-dcid conn)))
+         (token (or (quic-connection-retry-token conn) #()))
          (pn (quic-next-initial-pn conn)))
     (multiple-value-bind (header header-len key iv hp)
         (quic-build-initial-header dcid scid (length ack-frame)
-                                   :use-server-keys nil :key-dcid key-dcid :pn pn)
+                                   :use-server-keys nil :token token
+                                   :key-dcid key-dcid :pn pn)
       (quic-protect-initial-packet header header-len ack-frame pn key iv hp))))
 
 (defun quic-client-maybe-send-initial-ack (conn addr)
@@ -264,7 +274,8 @@ Used by loss recovery and PTO for Initial and Handshake CRYPTO data."
     (when (and sock peer frames)
       (case space
         (:initial
-         (let* ((dcid (quic-cid->bytes (quic-connection-dcid conn)))
+         (let* ((dcid (quic-cid->bytes (or (quic-connection-initial-peer-dcid conn)
+                                           (quic-connection-dcid conn))))
                 (scid (quic-cid->bytes (quic-connection-scid conn)))
                 (key-dcid (quic-cid->bytes (quic-initial-key-dcid conn)))
                 (token (or (quic-connection-retry-token conn) #()))
@@ -362,7 +373,8 @@ SCID so the second flight's Initial keys come from it."
       ;; SCID, which becomes our DCID (RFC 9001 5.2).
       (when (and server-scid-bytes (plusp (length server-scid-bytes)))
         (setf (quic-connection-dcid conn) (bytes->quic-cid server-scid-bytes)
-              (quic-connection-initial-dcid conn) (bytes->quic-cid server-scid-bytes)))
+              (quic-connection-initial-dcid conn) (bytes->quic-cid server-scid-bytes)
+              (quic-connection-initial-peer-dcid conn) (bytes->quic-cid server-scid-bytes)))
       (quic-client-send-initial
        conn (quic-connection-udp-socket conn)
        (quic-cid->bytes (quic-connection-dcid conn))
@@ -634,7 +646,24 @@ DCID, store token, resend Initial (RFC 9000 section 7.2)."
   (declare (optimize (safety 3)))
   (when (< (length bytes) 7)
     (return-from quic-client-handle-retry nil))
-  (unless (quic-verify-retry-tag bytes (quic-cid->bytes (quic-connection-dcid conn)))
+  ;; Retry is only valid in response to the first Initial and at most once
+  ;; (RFC 9000 section 17.2.5.2). A late or duplicate Retry must not reset
+  ;; the DCID or inject another Initial into a connection that is already
+  ;; past that point: the resulting Initial could key from the wrong CID
+  ;; and create a second server connection.
+  (when (or (quic-connection-retry-scid conn)
+            (plusp (quic-connection-hello-retry-count conn))
+            (not (eq (quic-connection-state conn) :initial)))
+    (quic-log :warn "Ignoring Retry in state ~A (already retried=~A)"
+              (quic-connection-state conn)
+              (not (null (quic-connection-retry-scid conn))))
+    (return-from quic-client-handle-retry nil))
+  ;; The Retry integrity tag covers the DCID from our first Initial, which
+  ;; is ORIGINAL-DCID even after the server's Initial changed our DCID.
+  (unless (quic-verify-retry-tag bytes
+                                (quic-cid->bytes
+                                 (or (quic-connection-original-dcid conn)
+                                     (quic-connection-dcid conn))))
     (quic-log :warn "Retry integrity check failed, ignoring")
     (return-from quic-client-handle-retry nil))
   (multiple-value-bind (retry-dcid server-scid token)
@@ -646,6 +675,7 @@ DCID, store token, resend Initial (RFC 9000 section 7.2)."
     ;; the server answers under the new ones, and neither side reads the other
     ;; again. The HRR path below does the same update for its second flight.
     (setf (quic-connection-initial-dcid conn) (bytes->quic-cid server-scid))
+    (setf (quic-connection-initial-peer-dcid conn) (bytes->quic-cid server-scid))
     (setf (quic-connection-retry-scid conn) (bytes->quic-cid server-scid))
     (setf (quic-connection-retry-token conn) token)
     (quic-log :info "Retry received, resending Initial with token (~D bytes)"
@@ -692,7 +722,9 @@ space even for late duplicates whose ACK was lost."
     ;; come from the ORIGINAL DCID, which the caller has captured.
     (let ((server-scid-bytes (quic-cid->bytes (quic-packet-scid pkt))))
       (when (> (length server-scid-bytes) 0)
-        (setf (quic-connection-dcid conn) (bytes->quic-cid server-scid-bytes))))
+        (setf (quic-connection-dcid conn) (bytes->quic-cid server-scid-bytes)
+              (quic-connection-initial-peer-dcid conn)
+              (bytes->quic-cid server-scid-bytes))))
     (let ((crypto-data (quic-recv-crypto-data conn plain)))
       (when crypto-data
         (quic-client-process-server-data conn crypto-data addr

@@ -226,6 +226,7 @@ way it sets its certificate.")
   (client-certificate nil)     ; the leaf the client authenticated with, once checked
   (resumption-ticket nil)        ; client resumption plist from NewSessionTicket
   (initial-dcid nil)             ; DCID Initial keys derive from (changes on Retry)
+  (initial-peer-dcid nil)        ; client: header DCID for Initial packets to the server
   (original-dcid nil)            ; client's DCID from its very first Initial (never Retry's SCID)
   (retry-scid nil)               ; client: the SCID a Retry handed us, once answered
   (hello-retry-count 0)          ; HelloRetryRequests answered (RFC 8446: at most one)
