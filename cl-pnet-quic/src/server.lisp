@@ -422,10 +422,12 @@ DCID-BYTES is the packet DCID, used for Initial key derivation."
     ;; Parse only a whole message: CRYPTO frames carry pieces, and a piece on
     ;; its own is not a ClientHello. Waiting here is what lets a multi-frame
     ;; ClientHello assemble instead of crashing the parse on a suffix.
-    (let ((message (and crypto-bytes
-                        (quic-buffered-handshake-message
-                         (quic-connection-handshake-state conn)
-                         (quic-connection-initial-crypto-ranges conn)))))
+    ;; Check for a complete ClientHello even when CRYPTO-BYTES is NIL: a
+    ;; duplicate Initial carries only already-received bytes, and that is
+    ;; exactly when the client is asking us to retransmit a flight it missed.
+    (let ((message (quic-buffered-handshake-message
+                    (quic-connection-handshake-state conn)
+                    (quic-connection-initial-crypto-ranges conn))))
       (when message
         (if (quic-connection-handshake-sent-p conn)
             (quic-server-resend-flight conn addr)
@@ -625,8 +627,7 @@ A Stateless Reset is recognised before decryption: it never decrypts, so
 without this the peer giving up on us looked like a stream of noise instead
 of the end of the connection (RFC 9000 section 10.3)."
   (when (quic-stateless-reset-p conn bytes)
-    (quic-log :warn "Received Stateless Reset from peer; closing the connection")
-    (setf (quic-connection-state conn) :closing)
+    (quic-note-stateless-reset conn)
     (return-from quic-short-packet-dispatch nil))
   ;; :third is a different address while one is already being validated, and
   ;; :refused is an address the peer told us not to follow. Neither is a packet
@@ -1194,6 +1195,11 @@ retransmitted Finished messages cannot cause resend storms."
   ;; and is dropped, retransmits included - they replay stored bytes and only
   ;; run while unconfirmed.
   (quic-drop-handshake-keys conn)
+  ;; The client has our Handshake flight (it sent Finished), so its Initial
+  ;; ServerHello was received too. Drop our Initial tracking with the keys:
+  ;; retransmitting Initial after completion only makes the client ACK it
+  ;; forever, and RFC 9001 4.9.1 lets the server discard Initial keys here.
+  (quic-clear-space-sent conn :initial)
   ;; We only get here after reading the client's Finished, which is a
   ;; Handshake packet: that is the point at which RFC 9000 section 8.1 says
   ;; the client's address is validated, and the send limit lifts with it.
@@ -1241,12 +1247,15 @@ bytes), or NIL when the buffer does not hold a whole message yet. Consuming it
 is what marks it handled, so a retransmitted flight is not processed twice."
   (let* ((buf (quic-connection-handshake-crypto-buffer conn))
          (pos (quic-connection-hs-consumed conn)))
-    (when (and buf (< (+ pos 4) (fill-pointer buf)))
+    (when (and buf
+               (<= (+ pos 4) (fill-pointer buf))
+               (quic-crypto-bytes-covered-p conn :handshake pos (+ pos 4)))
       (let* ((type (aref buf pos))
              (end (+ pos 4 (logior (ash (aref buf (+ pos 1)) 16)
                                   (ash (aref buf (+ pos 2)) 8)
                                   (aref buf (+ pos 3))))))
-        (when (<= end (fill-pointer buf))
+        (when (and (<= end (fill-pointer buf))
+                   (quic-crypto-bytes-covered-p conn :handshake pos end))
           (setf (quic-connection-hs-consumed conn) end)
           (return-from quic-server-next-client-message
             (values type (subseq buf pos end))))))))
@@ -1304,8 +1313,10 @@ that will never come. RFC 8446 4.4.2/4.4.3 says to terminate with
 bad_certificate (42) or decrypt_error (51), which a QUIC peer sees as
 CONNECTION_CLOSE carrying a TLS alert code (0x0100 + ALERT)."
   (quic-log :warn "Server: rejecting client authentication: ~A" reason)
+  (quic-note-connection-error conn
+                              "QUIC client authentication rejected: ~A" reason)
   (quic-close-connection conn (quic-alert-code alert))
-  (quic-abort-handshake conn :server)
+  (quic-abort-handshake conn :server reason)
   nil)
 
 (defun quic-server-client-finished (conn addr msg)
@@ -1318,7 +1329,7 @@ bytes are already in the transcript, only refreshes HANDSHAKE_DONE."
                                           '(:1rtt :closing))))))
     (when first-flight
       (unless (quic-verify-client-finished state msg)
-        (quic-abort-handshake conn :server)
+        (quic-abort-handshake conn :server "client Finished verification failed")
         (return-from quic-server-client-finished nil))
       (quic-server-transcript-add conn msg)
       ;; resumption_master_secret covers ClientHello...client Finished.
@@ -1793,8 +1804,11 @@ across packets instead of being sent as one oversized one.")
   "Split PAYLOAD into Handshake packets of at most
 +QUIC-HANDSHAKE-CRYPTO-CHUNK+ bytes, with consecutive packet numbers starting
 at FIRST-PN. Each chunk is its own CRYPTO frame at its stream offset, so a
-receiver reassembles the same byte stream from the packets in any order."
+receiver reassembles the same byte stream from the packets in any order.
+Returns (values packets meta), META being one (pn frames space size)
+descriptor per packet for sent-packet/loss tracking."
   (let ((packets '())
+        (meta '())
         (offset 0)
         (pn first-pn)
         (len (length payload)))
@@ -1804,17 +1818,20 @@ receiver reassembles the same byte stream from the packets in any order."
                     (frame (quic-cat (encode-varint 6)
                                      (encode-varint offset)
                                      (encode-varint (length chunk))
-                                     chunk)))
-               (push (quic-build-hs-packet s-hs-traffic dcid scid frame pn) packets)
+                                     chunk))
+                    (pkt (quic-build-hs-packet s-hs-traffic dcid scid frame pn)))
+               (push pkt packets)
+               (push (list pn (list frame) :handshake (length pkt)) meta)
                (incf pn)
                (setf offset end)))
-    (nreverse packets)))
+    (values (nreverse packets) (nreverse meta))))
 
 (defun quic-server-build-flight (conn dcid scid piece3 piece4 &key key-dcid)
-  "Build the server's Initial plus Handshake packets. Returns (values init-pkt hs-pkts),
-HS-PKTS being a non-empty list of Handshake packets carrying the CRYPTO stream.
-DCID is the header DCID (client's SCID); KEY-DCID is the client's DCID for Initial key derivation."
-
+  "Build the server's Initial plus Handshake packets. Returns (values init-pkt
+hs-pkts meta), HS-PKTS being a non-empty list of Handshake packets carrying the
+CRYPTO stream and META one datagram descriptor per flight datagram. DCID is
+the header DCID (client's SCID); KEY-DCID is the client's DCID for Initial key
+derivation."
   (let* ((sh-payload (getf piece3 :sh-bytes))
          (hs-payload (quic-cat
                                    (getf piece3 :ee-bytes)
@@ -1822,21 +1839,36 @@ DCID is the header DCID (client's SCID); KEY-DCID is the client's DCID for Initi
                                    (getf piece4 :cert-bytes)
                                    (getf piece4 :cert-verify-bytes)
                                    (getf piece4 :finished-bytes)))
-         (hs-pkts (quic-build-handshake-packets (getf piece3 :s-hs-traffic)
-                                                dcid scid hs-payload
-                                                (quic-next-handshake-pn conn)))
-         (first-hs (first hs-pkts)))
-    ;; Pad the Initial only so far as the coalesced datagram needs it: the
-    ;; 1200-byte rule (RFC 9000 14.1) is about the datagram, and the first
-    ;; Handshake packet alone usually clears it. A padded Initial ahead of a
-    ;; second packet meets strict peers as silence, so no padding when there
-    ;; is nothing to reach for.
-    (values (quic-build-initial-crypto-bytes dcid scid sh-payload :key-dcid key-dcid
-
-                                                          :pn (quic-next-initial-pn conn)
-                                                          :min-len (max 0 (- 1200 (length first-hs))))
-
-            hs-pkts)))
+         (first-hs-pn (quic-next-handshake-pn conn))
+         (init-pn (quic-next-initial-pn conn))
+         (hs-pkts nil)
+         (hs-meta nil))
+    (multiple-value-setq (hs-pkts hs-meta)
+      (quic-build-handshake-packets (getf piece3 :s-hs-traffic)
+                                    dcid scid hs-payload first-hs-pn))
+    (let* ((first-hs (first hs-pkts))
+           (init-frame (quic-crypto-frame 0 sh-payload))
+           (init-pkt (quic-build-initial-padded
+                      dcid scid init-frame :key-dcid key-dcid
+                      :pn init-pn
+                      :min-len (max 0 (- 1200 (length first-hs)))))
+           (init-meta (list init-pn (list init-frame)
+                            :initial (length init-pkt)))
+           (flight-meta
+             (if hs-meta
+                 (let* ((first-hs-entry (first hs-meta))
+                        ;; The first two packets share one datagram: count its
+                        ;; bytes once, on the Initial entry, so bytes-in-flight
+                        ;; matches the wire and an ACK releases exactly those.
+                        (coalesced (list (list init-pn (list init-frame)
+                                               :initial
+                                               (+ (length init-pkt) (length first-hs)))
+                                         (list (first first-hs-entry)
+                                               (second first-hs-entry)
+                                               :handshake 0))))
+                   (cons coalesced (mapcar #'list (rest hs-meta))))
+                 (list (list init-meta)))))
+      (values init-pkt hs-pkts flight-meta))))
 
 (defun quic-parse-hello-params (conn client-payload)
   "Parse ClientHello; decode and validate QUIC TPs, then apply the
@@ -1959,7 +1991,8 @@ the socket."
 (defun quic-server-send-flight-prefix (conn sock to)
   "Send as much of the stored server flight as the anti-amplification budget
 allows, keeping the rest in SERVER-FLIGHT-PENDING for a later flush. Returns
-the bytes sent.
+the bytes sent. Each datagram's packets are recorded in their packet-number
+space so loss detection and PTO can retransmit their CRYPTO frames.
 
 A Certificate message with intermediates can make the flight larger than
 three times the client's Initial. Withholding all of it deadlocks: the client
@@ -1972,15 +2005,85 @@ address is validated or the budget grows."
                       (when flight
                         (destructuring-bind (init . hs) flight
                           (quic-flight-datagrams init hs)))))
+         (pending-meta (or (quic-connection-server-flight-pending-meta conn)
+                           (when flight
+                             (quic-connection-server-flight-meta conn))))
          (sent 0))
     (loop while (and pending
                      (quic-may-send-amplification conn (length (first pending))))
-          do (let ((datagram (pop pending)))
+          do (let ((datagram (pop pending))
+                   (meta (and pending-meta (pop pending-meta))))
                (quic-send-packet sock datagram to)
                (quic-note-amplification-sent conn (length datagram))
+               (dolist (entry meta)
+                 (destructuring-bind (pn frames space size) entry
+                   (quic-record-sent-packet conn pn size frames t space)))
                (incf sent (length datagram))))
-    (setf (quic-connection-server-flight-pending conn) pending)
+    (setf (quic-connection-server-flight-pending conn) pending
+          (quic-connection-server-flight-pending-meta conn) pending-meta)
     sent))
+
+(defun quic-server-send-space-frames (conn space frames)
+  "Send FRAMES in packet-number SPACE as a new packet with the next PN.
+Used by server loss recovery and PTO for Initial and Handshake CRYPTO data.
+The packet is queued in PENDING-CRYPTO-RESENDS when the anti-amplification
+budget does not yet allow it; it is recorded only when actually sent."
+  (let* ((frames (quic-normalized-frames frames))
+         (payload (quic-concat-frames frames))
+         (sock (quic-connection-udp-socket conn))
+         (peer (quic-connection-peer-addr conn)))
+    (when (and sock peer frames)
+      (case space
+        (:initial
+         (let* ((hdr-dcid (or (quic-connection-initial-send-hdr-dcid conn)
+                              (quic-cid->bytes
+                               (or (quic-connection-client-scid conn)
+                                   (quic-connection-dcid conn)))))
+                (key-dcid (or (quic-connection-initial-send-key-dcid conn)
+                              (quic-cid->bytes (quic-initial-key-dcid conn))))
+                (scid (quic-cid->bytes (quic-connection-scid conn)))
+                (pn (quic-next-initial-pn conn))
+                (pkt (quic-build-initial-padded
+                      hdr-dcid scid payload :use-server-keys t
+                      :key-dcid key-dcid :pn pn :min-len 1200)))
+           (if (quic-may-send-amplification conn (length pkt))
+               (progn
+                 (quic-send-packet sock pkt (quic-peer-sockaddr peer))
+                 (quic-note-amplification-sent conn (length pkt))
+                 (quic-record-sent-packet conn pn (length pkt) frames t :initial)
+                 pkt)
+               (progn
+                 (push (list space pn pkt frames)
+                       (quic-connection-pending-crypto-resends conn))
+                 pkt))))
+        (:handshake
+         (let ((secret (or (quic-connection-hs-send-secret conn)
+                           (let ((state (quic-connection-tls13-state conn)))
+                             (and state
+                                  (cl-ssl.handshake::handshake-state-tls13-s-hs-traffic-secret
+                                   state))))))
+           (when secret
+             (let* ((dcid (or (quic-connection-initial-send-hdr-dcid conn)
+                              (quic-cid->bytes
+                               (or (quic-connection-client-scid conn)
+                                   (quic-connection-dcid conn)))))
+                    (scid (quic-cid->bytes (quic-connection-scid conn)))
+                    (pn (quic-next-handshake-pn conn))
+                    (pkt (quic-build-hs-packet secret dcid scid payload pn)))
+               (if (quic-may-send-amplification conn (length pkt))
+                   (progn
+                     (quic-send-packet sock pkt (quic-peer-sockaddr peer))
+                     (quic-note-amplification-sent conn (length pkt))
+                     (quic-record-sent-packet conn pn (length pkt)
+                                              frames t :handshake)
+                     pkt)
+                   (progn
+                     (push (list space pn pkt frames)
+                           (quic-connection-pending-crypto-resends conn))
+                     pkt))))))
+        (:1rtt
+         (quic-retransmit-frames conn frames)
+         t)))))
 
 (defun quic-server-flush-pending-flight (conn)
   "Send the rest of CONN's flight if the budget now allows it."
@@ -2000,7 +2103,15 @@ address is validated or the budget grows."
     (quic-log :debug "SEND-HANDSHAKE: ServerHello (~A bytes) EE (~A bytes)"
               (length sh-bytes) (length ee-bytes)))
   (quic-server-store-keys conn piece3)
-  (multiple-value-bind (init-pkt hs-pkts)
+  ;; A real flight supersedes any earlier Initial (HelloRetryRequest) flight:
+  ;; the client already proved it received the HRR by sending CH2, and
+  ;; retransmitting the HRR later would look like a second one.
+  (quic-clear-space-sent conn :initial)
+  (setf (quic-connection-initial-send-hdr-dcid conn) (copy-seq hdr-dcid)
+        (quic-connection-initial-send-key-dcid conn) (copy-seq key-dcid)
+        (quic-connection-hs-send-secret conn)
+        (copy-seq (getf piece3 :s-hs-traffic)))
+  (multiple-value-bind (init-pkt hs-pkts flight-meta)
       (quic-server-build-flight conn hdr-dcid server-scid piece3 piece4
                                 :key-dcid key-dcid)
     (quic-log :info "SEND-HANDSHAKE: init=~A hs=~{~A~^+~} sending-to ~A:~A init-first=~{~2,'0X~^ ~}"
@@ -2009,7 +2120,9 @@ address is validated or the budget grows."
               (getf addr :address) (getf addr :port)
               (quic-hex-head init-pkt 20))
     (setf (quic-connection-server-flight conn) (cons init-pkt hs-pkts)
-          (quic-connection-server-flight-pending conn) nil)
+          (quic-connection-server-flight-meta conn) flight-meta
+          (quic-connection-server-flight-pending conn) nil
+          (quic-connection-server-flight-pending-meta conn) nil)
     ;; Send what the budget allows rather than withholding the whole flight.
     ;; A chain with intermediates can exceed three times the client's Initial,
     ;; and a withheld flight leaves the client with nothing to acknowledge.
@@ -2030,24 +2143,36 @@ address is validated or the budget grows."
 
 
 (defun quic-server-resend-flight (conn addr)
-  "Re-send our stored Initial+Handshake flight for a duplicate Initial.
-Unblocks clients whose flight was lost; production use needs an
-anti-amplification resend budget (RFC 9000 section 14.5). Sent through the
-same prefix path as the first flight, so a large chain still respects the
-budget."
-
-  (let ((flight (quic-connection-server-flight conn))
+  "Re-send the outstanding CRYPTO frames of the stored Initial+Handshake
+flight for a duplicate Initial. Each frame is rebuilt in its own packet-number
+space with a fresh packet number through the normal amplification budget;
+frames already acknowledged are not repeated."
+  (let ((meta (quic-connection-server-flight-meta conn))
+        (flight (quic-connection-server-flight conn))
         (sock (quic-connection-udp-socket conn)))
-    (when (and flight sock)
-      ;; A duplicate Initial means the client did not get an answer, so start
-      ;; the flight over from the Initial rather than resuming a prefix it may
-      ;; never have seen. The budget still limits how much goes out.
-      (destructuring-bind (init-pkt . hs-pkts) flight
-        (setf (quic-connection-server-flight-pending conn)
-              (quic-flight-datagrams init-pkt hs-pkts)))
-      (let ((sent (quic-server-send-flight-prefix
-                   conn sock (quic-peer-sockaddr addr))))
-        (quic-log :info "Resent handshake flight (~A bytes)" sent)))))
+    (when (and sock (or meta flight))
+      (if meta
+          (progn
+            (dolist (datagram-meta meta)
+              (dolist (entry datagram-meta)
+                (destructuring-bind (orig-pn frames space size) entry
+                  (declare (ignore size))
+                  (let ((sent (find-if
+                               (lambda (e)
+                                 (and (eql (car e) orig-pn)
+                                      (eq (quic-entry-space e) space)))
+                               (quic-connection-sent-packets conn))))
+                    (when (and sent (not (fifth sent)))
+                      (quic-server-send-space-frames conn space frames))))))
+            (quic-log :info "Resent outstanding handshake flight frames"))
+          ;; Legacy connection with stored datagrams but no descriptors.
+          (destructuring-bind (init-pkt . hs-pkts) flight
+            (setf (quic-connection-server-flight-pending conn)
+                  (quic-flight-datagrams init-pkt hs-pkts)
+                  (quic-connection-server-flight-pending-meta conn) nil)
+            (let ((sent (quic-server-send-flight-prefix
+                         conn sock (quic-peer-sockaddr addr))))
+              (quic-log :info "Resent handshake flight (~A bytes)" sent)))))))
 
 
 (defun quic-server-transcript-payload (conn ch2)
@@ -2065,17 +2190,24 @@ HelloRetryRequest that is message_hash(CH1), the HRR, then CH2
 the HRR as the first handshake message, so the transcript stays
 CH1, HRR, message_hash(CH1), CH2."
   (let* ((hrr (quic-build-hello-retry-request conn (getf parsed :client-random)))
-         (pkt (quic-build-initial-crypto-bytes
-               hdr-dcid server-scid hrr
-               :key-dcid key-dcid :pn (quic-next-initial-pn conn)
-               :min-len 1200)))
+         (pn (quic-next-initial-pn conn))
+         (frame (quic-crypto-frame 0 hrr))
+         (pkt (quic-build-initial-padded
+               hdr-dcid server-scid frame :use-server-keys t
+               :key-dcid key-dcid :pn pn :min-len 1200)))
     (setf (quic-connection-hello-retry-count conn) 1
           ;; CH1 goes into the transcript only as a hash from here on.
           (quic-connection-client-hello-1 conn) (copy-seq ch1)
-          (quic-connection-server-hrr conn) hrr)
+          (quic-connection-server-hrr conn) hrr
+          ;; Remember how to rebuild Initial packets (including a PTO resend
+          ;; of this HRR) until the real flight replaces this context.
+          (quic-connection-initial-send-hdr-dcid conn) (copy-seq hdr-dcid)
+          (quic-connection-initial-send-key-dcid conn) (copy-seq key-dcid)
+          (quic-connection-hs-send-secret conn) nil)
     (quic-log :info "SEND-HRR: client offered groups ~{~A~^, ~}, requesting X25519"
               (mapcar #'car (getf parsed :key-shares)))
-    (quic-send-packet sock pkt (quic-peer-sockaddr addr))))
+    (quic-send-packet sock pkt (quic-peer-sockaddr addr))
+    (quic-record-sent-packet conn pn (length pkt) (list frame) t :initial)))
 
 (defun quic-server-send-hrr-or-close (conn parsed sock hdr-dcid server-scid key-dcid
                                      addr ch1)

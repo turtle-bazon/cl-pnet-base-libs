@@ -408,30 +408,44 @@ silent until the file fails to load."
     (eq t (cl-pnet-quic::quic-peer-stream-allowed-p conn 0))))
 (regression the-receive-window-stops-growing-at-its-ceiling
   "the receive window had no ceiling"
-  ;; Feed the flow-control check the situation it grows on: a window nearly
-  ;; spent, with the peer still sending. It has to stop at the ceiling rather
-  ;; than add another megabyte for ever.
-  (let ((conn (make-quic-connection :role :server)))
-    ;; A window that is all but spent and a peer that has used it all: the case
-    ;; the update exists for, one megabyte short of the ceiling.
-    (setf (cl-pnet-quic::quic-connection-max-data-sent conn)
-          (1- cl-pnet-quic::*quic-max-recv-data*))
-    (setf (cl-pnet-quic::quic-connection-data-received conn)
-          (cl-pnet-quic::quic-connection-max-data-sent conn))
-    (cl-pnet-quic::quic-check-flow-control conn)
-    (eq cl-pnet-quic::*quic-max-recv-data*
-        (cl-pnet-quic::quic-connection-max-data-sent conn))))
+  ;; The connection window slides with consumption, but the unconsumed span
+  ;; stops at its ceiling instead of adding another megabyte for ever.
+  (let* ((conn (make-quic-connection :role :server))
+         (consumed 10000000)
+         (ceiling 100000))
+    (let ((cl-pnet-quic::*quic-max-recv-data* ceiling))
+      (setf (cl-pnet-quic::quic-connection-data-consumed conn) consumed
+            (cl-pnet-quic::quic-connection-max-data-sent conn)
+            (+ consumed 1024)
+            (cl-pnet-quic::quic-connection-data-received conn)
+            (cl-pnet-quic::quic-connection-max-data-sent conn))
+      (cl-pnet-quic::quic-check-flow-control conn)
+      (= (+ consumed ceiling)
+         (cl-pnet-quic::quic-connection-max-data-sent conn)))))
 (regression the-stream-receive-window-stops-growing-at-its-ceiling
   "one stream's receive window had no ceiling"
   (let* ((conn (make-quic-connection :role :server))
+         (stream (cl-pnet-quic::quic-create-stream conn 0))
+         (consumed 10000000)
+         (ceiling 100000))
+    (let ((cl-pnet-quic::*quic-max-recv-stream-data* ceiling))
+      (setf (cl-pnet-quic::quic-stream-recv-consumed stream) consumed
+            (cl-pnet-quic::quic-stream-recv-window stream)
+            (+ consumed 1024)
+            (cl-pnet-quic::quic-stream-recv-offset stream)
+            (cl-pnet-quic::quic-stream-recv-window stream))
+      (cl-pnet-quic::quic-check-stream-flow-control conn stream)
+      (= (+ consumed ceiling)
+         (cl-pnet-quic::quic-stream-recv-window stream)))))
+(regression window-update-checks-wire-room
+  "a partial frame stalled the sender while consumed backlog hid the full window"
+  (let* ((conn (make-quic-connection :role :server))
          (stream (cl-pnet-quic::quic-create-stream conn 0)))
-    (setf (cl-pnet-quic::quic-stream-recv-window stream)
-          (1- cl-pnet-quic::*quic-max-recv-stream-data*))
-    (setf (cl-pnet-quic::quic-stream-recv-offset stream)
-          (cl-pnet-quic::quic-stream-recv-window stream))
+    (setf (cl-pnet-quic::quic-stream-recv-window stream) 100000
+          (cl-pnet-quic::quic-stream-recv-offset stream) 99900
+          (cl-pnet-quic::quic-stream-recv-consumed stream) 50000)
     (cl-pnet-quic::quic-check-stream-flow-control conn stream)
-    (eq cl-pnet-quic::*quic-max-recv-stream-data*
-        (cl-pnet-quic::quic-stream-recv-window stream))))
+    (> (cl-pnet-quic::quic-stream-recv-window stream) 100000)))
 (defun stale-handshake-conn (long)
   "A server connection stuck in :initial, stamped as heard from LONG seconds
 ago - what a spoofed Initial that never completed its handshake leaves."
@@ -995,7 +1009,7 @@ transport writes one."
   ;; last STREAM frame, the peer never got it, and BLOCKED is its plea to hear
   ;; it again.
   (let ((conn (make-quic-connection :role :server)))
-    (setf (cl-pnet-quic::quic-connection-data-received conn)
+    (setf (cl-pnet-quic::quic-connection-data-consumed conn)
           (cl-pnet-quic::quic-connection-max-data-sent conn))
     (cl-pnet-quic::quic-process-frames conn (u8 '(20 64 16 0 0)))
     (and (> (cl-pnet-quic::quic-connection-max-data-sent conn) 1048576)
@@ -1013,7 +1027,7 @@ transport writes one."
   (let* ((conn (make-quic-connection :role :server))
          (stream (cl-pnet-quic::quic-create-stream conn 0)))
     (setf (cl-pnet-quic::quic-stream-recv-window stream) 4096
-          (cl-pnet-quic::quic-stream-recv-offset stream) 4096)
+          (cl-pnet-quic::quic-stream-recv-consumed stream) 4096)
     (cl-pnet-quic::quic-process-frames conn (u8 '(21 0 80 0)))
     (and (> (cl-pnet-quic::quic-stream-recv-window stream) 4096)
          (frame-type-queued-p conn #x11))))
@@ -1317,6 +1331,10 @@ transport writes one."
   (let ((conn (make-quic-connection :role :server)))
     (cl-pnet-quic::quic-record-sent-packet conn 5 100 (list (u8 '(8 0 0 1 65))))
     (setf (second (first (cl-pnet-quic::quic-connection-sent-packets conn))) 0)
+    ;; RFC 9002 6.1: a later packet must be acknowledged before age alone
+    ;; can declare an earlier packet lost; a packet older than largest_acked
+    ;; times out after the loss delay.
+    (setf (cl-pnet-quic::quic-space-largest-acked-pn conn :1rtt) 6)
     (multiple-value-bind (lost eliciting)
         (cl-pnet-quic::quic-detect-lost-packets conn)
       (and (equal (mapcar #'first lost) '(5))
@@ -1879,6 +1897,71 @@ is what an old but otherwise genuine token looks like on the wire."
                 (let ((cl-pnet-quic::*quic-client-trust-store* nil))
                   (null (cl-pnet-quic::quic-verify-peer-certificate-chain
                          (list der) "localhost")))))
+(regression clienthello-offers-supported-groups
+  "supported_groups was missing from the ClientHello"
+  ;; aioquic rejects a ClientHello without supported_groups (0x000a) with
+  ;; missing_extension; it has to name the groups we can actually use.
+  (let* ((conn (make-quic-connection :role :client))
+         (ch (cl-pnet-quic::quic-build-client-hello conn nil))
+         (parsed (cl-pnet-quic::quic-parse-client-hello ch))
+         (groups (getf parsed :supported-groups)))
+    (and (member #x001d groups)
+         (member #x0017 groups))))
+(regression stream-window-slides-as-bytes-are-consumed
+  "the stream and connection windows did not move as data was consumed"
+  (let ((conn (make-quic-connection :role :server))
+        (data (make-array 1048576 :element-type '(unsigned-byte 8)
+                          :initial-element 7)))
+    (cl-pnet-quic::quic-process-frames
+     conn (stream-frame-bytes 0 0 data nil))
+    (let ((stream (cl-pnet-quic::quic-get-stream conn 0)))
+      (cl-pnet-quic::quic-consume-stream-data conn 0 1048576)
+      (and (= 1048576 (cl-pnet-quic::quic-stream-recv-consumed stream))
+           (> (cl-pnet-quic::quic-stream-recv-window stream) 1048576)
+           (> (cl-pnet-quic::quic-connection-max-data-sent conn) 1048576)
+           (= 1048576 (cl-pnet-quic::quic-connection-data-consumed conn))))))
+(regression body-over-two-megabytes-keeps-flowing
+  "a body larger than the 2 MiB stream window stalled"
+  (let ((conn (make-quic-connection :role :server))
+        (chunk (make-array 524288 :element-type '(unsigned-byte 8)
+                          :initial-element 3))
+        (failed nil))
+    (loop for offset from 0 below 4194304 by 524288 do
+      (cl-pnet-quic::quic-process-frames
+       conn (stream-frame-bytes 0 offset chunk nil))
+      (when (close-queued-p conn) (setf failed t))
+      (cl-pnet-quic::quic-consume-stream-data conn 0 (+ offset 524288)))
+    (and (not failed)
+         (= 4194304 (cl-pnet-quic::quic-connection-data-received conn))
+         (= 4194304 (cl-pnet-quic::quic-connection-data-consumed conn))
+         (= 4194304 (cl-pnet-quic::quic-stream-recv-offset
+                     (cl-pnet-quic::quic-get-stream conn 0))))))
+(regression duplicate-stream-frames-do-not-double-count
+  "retransmitted STREAM frames inflated connection flow-control usage"
+  (let ((conn (make-quic-connection :role :server))
+        (a (make-array 100 :element-type '(unsigned-byte 8) :initial-element 1))
+        (b (make-array 100 :element-type '(unsigned-byte 8) :initial-element 2)))
+    (cl-pnet-quic::quic-process-frames conn (stream-frame-bytes 0 0 a nil))
+    (cl-pnet-quic::quic-process-frames conn (stream-frame-bytes 0 0 a nil))
+    (let ((after-dup (cl-pnet-quic::quic-connection-data-received conn)))
+      (cl-pnet-quic::quic-process-frames conn (stream-frame-bytes 0 50 b nil))
+      (let ((after-overlap
+              (cl-pnet-quic::quic-connection-data-received conn)))
+        (cl-pnet-quic::quic-process-frames conn (stream-frame-bytes 0 0 b nil))
+        (and (= 100 after-dup)
+             (= 150 after-overlap)
+             (= 150 (cl-pnet-quic::quic-connection-data-received conn)))))))
+(regression reset-stream-releases-flow-control-credit
+  "a reset stream kept its received bytes accounted against the connection"
+  (let ((conn (make-quic-connection :role :server))
+        (data (make-array 100 :element-type '(unsigned-byte 8)
+                          :initial-element 4)))
+    (cl-pnet-quic::quic-process-frames conn (stream-frame-bytes 0 0 data nil))
+    ;; RESET_STREAM type 0x04, stream 0, error 0, final size 100.
+    (cl-pnet-quic::quic-process-frames
+     conn (cl-pnet-quic::quic-cat (u8 '(4 0 0))
+                                  (cl-pnet-quic::encode-varint 100)))
+    (= 100 (cl-pnet-quic::quic-connection-data-consumed conn))))
 (regression trusted-peer-certificate-is-accepted
   "a certificate in the trust store was refused"
   (let* ((path (merge-pathnames "server-cert.pem" *test-certs-dir*))
@@ -1893,6 +1976,45 @@ is what an old but otherwise genuine token looks like on the wire."
                      (cl-pnet-quic::*quic-client-trust-store* (list path)))
                 (null (cl-pnet-quic::quic-verify-peer-certificate-chain
                        (list der) "elsewhere.example"))))
+(regression trust-store-loads-every-certificate-in-a-bundle
+  "a PEM bundle only anchored its first certificate"
+  ;; The test CA is the second certificate in the bundle; the chain can only
+  ;; verify if every CERTIFICATE block is loaded.
+  (let* ((dir (merge-pathnames
+               (format nil "quic-bundle-~36R/" (random 1296))
+               #p"/tmp/opencode/"))
+         (file (merge-pathnames "bundle.pem" dir))
+         (leaf (cert-der "test-ca-signed-cert.pem")))
+    (ensure-directories-exist file)
+    (with-open-file (out file :direction :output :element-type '(unsigned-byte 8))
+      (write-sequence (cl-pnet-quic::quic-read-file-octets
+                       (merge-pathnames "server-cert.pem" *test-certs-dir*))
+                      out)
+      (write-sequence (cl-pnet-quic::quic-read-file-octets
+                       (merge-pathnames "test-ca-cert.pem" *test-certs-dir*))
+                      out))
+    (unwind-protect
+         (let ((cl-pnet-quic::*quic-client-trust-store* (list file)))
+           (not (null (cl-pnet-quic::quic-verify-peer-certificate-chain
+                       (list leaf) "localhost"))))
+      (ignore-errors (uiop:delete-directory-tree dir :validate t)))))
+(regression trust-store-directory-loads-its-anchors
+  "a directory trust store did not load the certificates in it"
+  (let* ((dir (merge-pathnames
+               (format nil "quic-dir-~36R/" (random 1296))
+               #p"/tmp/opencode/"))
+         (anchor (merge-pathnames "test-ca-cert.pem" dir))
+         (leaf (cert-der "test-ca-signed-cert.pem")))
+    (ensure-directories-exist anchor)
+    (with-open-file (out anchor :direction :output :element-type '(unsigned-byte 8))
+      (write-sequence (cl-pnet-quic::quic-read-file-octets
+                       (merge-pathnames "test-ca-cert.pem" *test-certs-dir*))
+                      out))
+    (unwind-protect
+         (let ((cl-pnet-quic::*quic-client-trust-store* (list dir)))
+           (not (null (cl-pnet-quic::quic-verify-peer-certificate-chain
+                       (list leaf) "localhost"))))
+      (ignore-errors (uiop:delete-directory-tree dir :validate t)))))
 
 
 
@@ -3364,3 +3486,207 @@ end, which is the shape the receive path reads."
          (fifth (find 5 (cl-pnet-quic::quic-connection-sent-packets conn)
                       :key #'car))
          (zerop (cl-pnet-quic::quic-connection-bytes-in-flight conn)))))
+
+(regression quic-client-certificate-refusal-records-and-notifies
+  "a refused server certificate did not record its cause or notify the protocol"
+  (let* ((conn (make-quic-connection :role :client))
+         (alpn "quic-error-cert-test")
+         (seen nil)
+         (der (cert-der "server-cert.pem"))
+         (body (cl-pnet-quic::quic-cat
+                (u8 '(0))
+                (u8 (list (ldb (byte 8 16) (+ 5 (length der)))
+                          (ldb (byte 8 8) (+ 5 (length der)))
+                          (ldb (byte 8 0) (+ 5 (length der)))
+                          (ldb (byte 8 16) (length der))
+                          (ldb (byte 8 8) (length der))
+                          (ldb (byte 8 0) (length der))))
+                der
+                (u8 '(0 0))))
+         (blen (length body))
+         (msg (cl-pnet-quic::quic-cat
+               (u8 (list 11
+                         (ldb (byte 8 16) blen)
+                         (ldb (byte 8 8) blen)
+                         (ldb (byte 8 0) blen)))
+               body)))
+    (quic-register-stream-protocol
+     alpn nil nil
+     :connection-error (lambda (c condition)
+                         (declare (ignore c))
+                         (push condition seen)))
+    (let ((*quic-client-trust-store* nil)
+          (*quic-client-allow-untrusted* nil))
+      (setf (cl-pnet-quic::quic-connection-negotiated-alpn conn) alpn
+            (cl-pnet-quic::quic-connection-server-name conn) "localhost"
+            (quic-connection-state conn) :handshake)
+      (let ((accepted (cl-pnet-quic::quic-client-process-certificate
+                       conn msg nil))
+            (err (quic-connection-error conn)))
+        (and (null accepted)
+             err
+             (search "certificate rejected" (princ-to-string err))
+             (= 1 (length seen))
+             (eq (first seen) err))))))
+
+(regression quic-frame-retransmittable-filter
+  "PING/PADDING/ACK/CRYPTO/DATAGRAM frames were re-queued on loss"
+  (let ((retransmittable
+          (lambda (type)
+            (cl-pnet-quic::quic-frame-retransmittable-p
+             (u8 (list type 0))))))
+    (and (not (funcall retransmittable #x00))
+         (not (funcall retransmittable #x01))
+         (not (funcall retransmittable #x02))
+         (not (funcall retransmittable #x03))
+         (not (funcall retransmittable #x06))
+         (not (funcall retransmittable #x30))
+         (not (funcall retransmittable #x31))
+         (funcall retransmittable #x08)
+         (funcall retransmittable #x10)
+         (funcall retransmittable #x18)
+         (funcall retransmittable #x1c))))
+
+(regression sent-packets-are-tracked-per-space
+  "an ACK in one packet-number space acknowledged another space's packet"
+  (let ((conn (make-quic-connection :role :server))
+        (frame (u8 '(8 0 0 1 65)))
+        (ack (u8 '(2 5 0 0 0))))
+    (dolist (space '(:initial :handshake :1rtt))
+      (cl-pnet-quic::quic-record-sent-packet conn 5 100 (list frame) t space))
+    (cl-pnet-quic::quic-process-ack-frame conn ack 1 :initial)
+    (let ((initial (cl-pnet-quic::quic-space-entries conn :initial))
+          (handshake (cl-pnet-quic::quic-space-entries conn :handshake))
+          (onertt (cl-pnet-quic::quic-space-entries conn :1rtt)))
+      (and (null initial)
+           (= 1 (length handshake))
+           (not (fifth (first handshake)))
+           (= 1 (length onertt))
+           (not (fifth (first onertt)))
+           (= 5 (cl-pnet-quic::quic-space-largest-acked-pn conn :initial))
+           (= -1 (cl-pnet-quic::quic-space-largest-acked-pn conn :handshake))
+           (= -1 (cl-pnet-quic::quic-space-largest-acked-pn conn :1rtt))
+           (= 200 (cl-pnet-quic::quic-connection-bytes-in-flight conn))))))
+
+(regression loss-detection-is-per-space
+  "a loss in one packet-number space declared another space's packet lost"
+  (let ((conn (make-quic-connection :role :server))
+        (frame (u8 '(8 0 0 1 65))))
+    (cl-pnet-quic::quic-record-sent-packet conn 5 100 (list frame) t :initial)
+    (cl-pnet-quic::quic-record-sent-packet conn 5 100 (list frame) t :handshake)
+    (cl-pnet-quic::quic-record-sent-packet conn 5 100 (list frame) t :1rtt)
+    (setf (cl-pnet-quic::quic-space-largest-acked-pn conn :initial) 9)
+    (multiple-value-bind (lost eliciting)
+        (cl-pnet-quic::quic-detect-lost-packets conn :initial)
+      (and (equal (mapcar #'first lost) '(5))
+           (eq :initial (third (first lost)))
+           eliciting
+           (null (cl-pnet-quic::quic-space-entries conn :initial))
+           (= 1 (length (cl-pnet-quic::quic-space-entries conn :handshake)))
+           (= 1 (length (cl-pnet-quic::quic-space-entries conn :1rtt)))
+           (= 200 (cl-pnet-quic::quic-connection-bytes-in-flight conn))))))
+
+(regression crypto-retransmission-does-not-duplicate-data
+  "a retransmitted CRYPTO frame was appended to the transcript again"
+  (let ((conn (make-quic-connection :role :server))
+        (hs (cl-pnet-quic::quic-fresh-crypto-buffer)))
+    (multiple-value-bind (first-bytes)
+        (cl-pnet-quic::quic-accumulate-crypto conn hs (u8 '(6 0 4 1 2 3 4)) :initial)
+      (multiple-value-bind (duplicate-bytes)
+          (cl-pnet-quic::quic-accumulate-crypto conn hs (u8 '(6 0 4 1 2 3 4)) :initial)
+        (multiple-value-bind (overlap-bytes)
+            (cl-pnet-quic::quic-accumulate-crypto conn hs (u8 '(6 2 4 3 4 5 6)) :initial)
+          (and (equalp (coerce first-bytes 'list) '(1 2 3 4))
+               (null duplicate-bytes)
+               (equalp (coerce overlap-bytes 'list) '(5 6))
+               (= 6 (fill-pointer hs))
+               (equalp (coerce hs 'list) '(1 2 3 4 5 6))
+               (cl-pnet-quic::quic-crypto-bytes-covered-p conn :initial 0 6)))))))
+
+(regression crypto-range-coverage-requires-no-holes
+  "a handshake message was parsed across a missing CRYPTO range"
+  (let ((conn (make-quic-connection :role :server)))
+    (cl-pnet-quic::quic-note-crypto-range conn :initial 0 10)
+    (and (cl-pnet-quic::quic-crypto-bytes-covered-p conn :initial 0 10)
+         (cl-pnet-quic::quic-crypto-bytes-covered-p conn :initial 2 8)
+         (not (cl-pnet-quic::quic-crypto-bytes-covered-p conn :initial 0 11))
+         (not (cl-pnet-quic::quic-crypto-bytes-covered-p conn :handshake 0 1))
+         (progn
+           (cl-pnet-quic::quic-note-crypto-range conn :initial 10 5)
+           (cl-pnet-quic::quic-crypto-bytes-covered-p conn :initial 0 15)))))
+
+(regression handshake-packets-record-space-and-crypto-meta
+  "Handshake packets were sent without loss-recovery descriptors"
+  (let* ((secret (make-array 32 :element-type '(unsigned-byte 8)
+                                :initial-element 7))
+         (dcid (u8 '(1 2 3 4 5 6 7 8)))
+         (scid (u8 '(9 9 9 9 9 9 9 9)))
+         (payload (make-array (+ 1024 1024 100)
+                              :element-type '(unsigned-byte 8)
+                              :initial-element 65)))
+    (multiple-value-bind (packets meta)
+        (cl-pnet-quic::quic-build-handshake-packets
+         secret dcid scid payload 0)
+      (and (= 3 (length packets))
+           (= 3 (length meta))
+           (equal (mapcar #'first meta) '(0 1 2))
+           (every (lambda (entry pkt)
+                    (destructuring-bind (pn frames space size) entry
+                      (and (integerp pn)
+                           (= 1 (length frames))
+                           (= #x06 (cl-pnet-quic::quic-frame-type-of
+                                     (first frames)))
+                           (eq :handshake space)
+                           (= (length pkt) size))))
+                  meta packets)))))
+
+(regression server-flight-meta-covers-initial-and-handshake
+  "the server flight had no Initial/Handshake loss-recovery descriptors"
+  (let* ((conn (make-quic-connection :role :server))
+         (dcid (u8 '(1 2 3 4 5 6 7 8)))
+         (scid (u8 '(9 9 9 9 9 9 9 9)))
+         (secret (make-array 32 :element-type '(unsigned-byte 8)
+                                :initial-element 7))
+         (piece3 (list :sh-bytes (u8 '(1 2 3))
+                       :ee-bytes (u8 '(4 5))
+                       :s-hs-traffic secret))
+         (piece4 (list :cert-bytes (u8 '(6 7))
+                       :cert-verify-bytes (u8 '(8))
+                       :finished-bytes (u8 '(9 10)))))
+    (multiple-value-bind (init hs meta)
+        (cl-pnet-quic::quic-server-build-flight
+         conn dcid scid piece3 piece4 :key-dcid dcid)
+      (let* ((first-datagram (first meta))
+             (initial-entry (find :initial first-datagram :key #'third))
+             (handshake-entry (find :handshake first-datagram :key #'third))
+             (all (apply #'append meta)))
+        (and (vectorp init)
+             (= 1 (length hs))
+             initial-entry
+             handshake-entry
+             (= (length init)
+                (- (fourth initial-entry) (length (first hs))))
+             (= 0 (fourth handshake-entry))
+             (= 1 (count :initial all :key #'third))
+             (= 1 (count :handshake all :key #'third)))))))
+
+(regression loss-timers-are-armed-per-space
+  "one shared loss timer let an Initial loss cancel Handshake/1-RTT PTO"
+  (let ((conn (make-quic-connection :role :server))
+        (frame (u8 '(8 0 0 1 65))))
+    (dolist (space '(:initial :handshake :1rtt))
+      (cl-pnet-quic::quic-record-sent-packet conn 1 100 (list frame) t space))
+    (let ((initial (cl-pnet-quic::quic-space-loss-detect-time conn :initial))
+          (handshake (cl-pnet-quic::quic-space-loss-detect-time conn :handshake))
+          (onertt (cl-pnet-quic::quic-space-loss-detect-time conn :1rtt)))
+      (and (numberp initial)
+           (numberp handshake)
+           (numberp onertt)
+           (progn
+             (cl-pnet-quic::quic-clear-space-sent conn :initial)
+             (cl-pnet-quic::quic-rearm-loss-timer conn :initial)
+             (and (null (cl-pnet-quic::quic-space-loss-detect-time conn :initial))
+                  (eql handshake
+                       (cl-pnet-quic::quic-space-loss-detect-time conn :handshake))
+                  (eql onertt
+                       (cl-pnet-quic::quic-space-loss-detect-time conn :1rtt))))))))

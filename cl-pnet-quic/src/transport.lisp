@@ -55,6 +55,7 @@ window turn over one packet at a time, and cost a send syscall each.")
   (recv-window 1048576)
   (send-offset 0)
   (recv-offset 0)
+  (recv-consumed 0) ; contiguous bytes handed to the application (flow-control credit)
   state ; :open :half-closed-local :half-closed-remote :closed :reset :reset-sent
   (receive-error nil)
   (recv-ranges nil) ; received (start . end) intervals for reassembly
@@ -124,7 +125,8 @@ way it sets its certificate.")
   (max-data 1048576)           ; connection-level send limit
   (max-stream-data 1048576)    ; per-stream send limit
   (data-sent 0)                ; connection-level bytes sent
-  (data-received 0)            ; connection-level bytes received
+  (data-received 0)            ; connection-level highest-offset bytes received
+  (data-consumed 0)            ; connection-level bytes consumed by the app
   (max-data-sent 1048576)      ; max-data value we sent to peer
   (max-data-received 1048576)  ; max-data value peer sent us
   ;; ACK state (RFC 9000 sec 19.3)
@@ -143,9 +145,13 @@ way it sets its certificate.")
   (trust-store :inherit)
   (peer-addr nil) ; list (:address "..." :port N)
   ;; Loss detection (RFC 9002)
-  (sent-packets nil)           ; list of (pn time-sent size frames acked)
+  (sent-packets nil)           ; list of (pn time-sent size frames acked space)
   (largest-acked-pn -1)        ; highest 1-RTT pn acked (packet loss threshold)
-  (loss-detect-time nil)       ; when to fire loss detection timer
+  (initial-largest-acked-pn -1) ; highest Initial-space pn acked
+  (handshake-largest-acked-pn -1) ; highest Handshake-space pn acked
+  (loss-detect-time nil)       ; when to fire 1-RTT loss detection timer
+  (initial-loss-detect-time nil) ; Initial-space loss/PTO timer
+  (handshake-loss-detect-time nil) ; Handshake-space loss/PTO timer
   (pto-time nil)               ; probe timeout
   (pto-count 0)                ; consecutive PTOs
   (loss-probe-outstanding 0)   ; number of probe packets in flight
@@ -166,7 +172,9 @@ way it sets its certificate.")
   (peer-max-udp-payload 1350)     ; peer's max_udp_payload_size (send cap)
   (peer-max-datagram-frame-size 0) ; peer's max_datagram_frame_size (RFC 9220 3)
   (datagram-callback nil)          ; (fn payload) for received DATAGRAM frames
-  (last-ack-eliciting-sent nil)  ; time last ack-eliciting packet was sent
+  (last-ack-eliciting-sent nil)  ; time last 1-RTT ack-eliciting packet was sent
+  (initial-last-ack-eliciting-sent nil) ; Initial-space last ack-eliciting send time
+  (handshake-last-ack-eliciting-sent nil) ; Handshake-space last ack-eliciting send time
   ;; Congestion control (RFC 9002 sec 7)
   (congestion-window 12000)    ; CWND in bytes (init = 10 * MTU)
   (bytes-in-flight 0)          ; bytes currently in flight
@@ -273,11 +281,18 @@ way it sets its certificate.")
                         ; live on the connection the callbacks run against
   (alpn-protocols '("h3")) ; client: the ALPN offer built into the ClientHello
   (application-state nil) ; protocol-private state for the negotiated ALPN
+  (error nil)             ; fatal QUIC error condition, for prompt delivery
   (peer-certificate nil) ; client: the server's verified X.509 certificate
   (server-name nil)       ; client: the name we asked for (SNI, and what the
                           ; server certificate has to be valid for)
   (server-flight nil) ; stored (init-pkt hs-pkt) for flight resend on dup Initial
+  (server-flight-meta nil) ; per-datagram sent-packet descriptors for SERVER-FLIGHT
   (server-flight-pending nil) ; flight datagrams the amplification budget has not allowed yet
+  (server-flight-pending-meta nil) ; descriptors matching SERVER-FLIGHT-PENDING
+  (initial-send-hdr-dcid nil) ; server: header DCID for retransmitted Initial CRYPTO
+  (initial-send-key-dcid nil) ; server: key DCID for retransmitted Initial CRYPTO
+  (hs-send-secret nil) ; server: Handshake traffic secret for retransmission packets
+  (pending-crypto-resends nil) ; server: queued (space pn pkt frames) awaiting amplification budget
   (retry-used-p nil)      ; T once we challenged this conn with Retry
   (blocked-sends nil) ; list of (stream-id data fin) stalled by flow/congestion
   ;; Called after a maintenance pass that had stalled sends, so a streamed
@@ -426,20 +441,147 @@ share one range list."
                     result)))
             (quic-cat header rest-frames)))))))
 
-(defun quic-highest-sent-pn (conn)
+(defun quic-entry-space (entry)
+  "The packet-number space of a sent-packet ENTRY. Five-element entries
+from older callers have no tag and belong to 1-RTT."
+  (or (and (consp entry) (sixth entry)) :1rtt))
+
+(defun quic-space-largest-acked-pn (conn space)
+  "Highest packet number acknowledged in SPACE."
+  (ecase space
+    (:initial (quic-connection-initial-largest-acked-pn conn))
+    (:handshake (quic-connection-handshake-largest-acked-pn conn))
+    (:1rtt (quic-connection-largest-acked-pn conn))))
+
+(defun (setf quic-space-largest-acked-pn) (value conn space)
+  (ecase space
+    (:initial (setf (quic-connection-initial-largest-acked-pn conn) value))
+    (:handshake (setf (quic-connection-handshake-largest-acked-pn conn) value))
+    (:1rtt (setf (quic-connection-largest-acked-pn conn) value))))
+
+(defun quic-space-loss-detect-time (conn space)
+  "Time the loss/PTO timer for SPACE next fires, or NIL."
+  (ecase space
+    (:initial (quic-connection-initial-loss-detect-time conn))
+    (:handshake (quic-connection-handshake-loss-detect-time conn))
+    (:1rtt (quic-connection-loss-detect-time conn))))
+
+(defun (setf quic-space-loss-detect-time) (value conn space)
+  (ecase space
+    (:initial (setf (quic-connection-initial-loss-detect-time conn) value))
+    (:handshake (setf (quic-connection-handshake-loss-detect-time conn) value))
+    (:1rtt (setf (quic-connection-loss-detect-time conn) value))))
+
+(defun quic-space-last-ack-eliciting-sent (conn space)
+  "Time the last ack-eliciting packet in SPACE was sent."
+  (ecase space
+    (:initial (quic-connection-initial-last-ack-eliciting-sent conn))
+    (:handshake (quic-connection-handshake-last-ack-eliciting-sent conn))
+    (:1rtt (quic-connection-last-ack-eliciting-sent conn))))
+
+(defun (setf quic-space-last-ack-eliciting-sent) (value conn space)
+  (ecase space
+    (:initial (setf (quic-connection-initial-last-ack-eliciting-sent conn) value))
+    (:handshake (setf (quic-connection-handshake-last-ack-eliciting-sent conn) value))
+    (:1rtt (setf (quic-connection-last-ack-eliciting-sent conn) value))))
+
+(defun quic-space-entries (conn &optional space)
+  "Sent-packet entries of CONN, filtered to SPACE when non-NIL."
+  (if space
+      (remove-if-not (lambda (entry)
+                       (eq (quic-entry-space entry) space))
+                     (quic-connection-sent-packets conn))
+      (copy-list (quic-connection-sent-packets conn))))
+
+(defun quic-normalized-frames (frames)
+  "FRAMES as a list of raw frame vectors. A single vector is one frame,
+not a sequence of frame bytes to iterate."
+  (cond ((null frames) nil)
+        ((vectorp frames) (list frames))
+        ((listp frames) frames)
+        (t (list frames))))
+
+(defun quic-payload-has-crypto-frame-p (data)
+  "True when decrypted payload DATA contains a CRYPTO frame (type 0x06)."
+  (let ((pos 0))
+    (loop while (< pos (length data))
+          do (multiple-value-bind (frame-type n) (decode-varint data pos)
+               (incf pos n)
+               (cond
+                 ((= frame-type #x06) (return-from quic-payload-has-crypto-frame-p t))
+                 ((or (= frame-type #x02) (= frame-type #x03))
+                  (setf pos (quic-skip-ack-frame-data data pos)))
+                 ((= frame-type #x00)
+                  (setf pos (quic-skip-padding-data data pos)))
+                 ((or (= frame-type #x1c) (= frame-type #x1d))
+                  (setf pos (quic-skip-close-frame-data data pos frame-type)))
+                 (t (return nil)))))
+    nil))
+
+(defun quic-crypto-frame (offset data)
+  "Encode a CRYPTO frame with payload DATA at stream OFFSET."
+  (quic-cat (encode-varint #x06)
+            (encode-varint offset)
+            (encode-varint (length data))
+            data))
+
+(defun quic-ping-frame ()
+  "A raw PING frame (type 0x01)."
+  (make-array 1 :element-type '(unsigned-byte 8) :initial-contents '(#x01)))
+
+(defun quic-concat-frames (frames)
+  "Concatenate the raw frame vectors in FRAMES into one payload vector."
+  (let ((list (quic-normalized-frames frames)))
+    (if list
+        (reduce #'quic-cat list)
+        (make-array 0 :element-type '(unsigned-byte 8)))))
+
+(defun quic-crypto-frames-in (frames)
+  "The raw CRYPTO frame vectors in FRAMES."
+  (remove-if-not (lambda (frame)
+                   (eql (quic-frame-type-of frame) #x06))
+                 (quic-normalized-frames frames)))
+
+(defun quic-space-unacked-entries (conn space)
+  "Sent entries in SPACE not yet acknowledged."
+  (remove-if #'fifth (quic-space-entries conn space)))
+
+(defun quic-clear-space-sent (conn space)
+  "Forget all sent-packet state for packet-number SPACE.
+Unacknowledged bytes of the discarded packets leave flight too: they can
+never be acknowledged now that their entries are gone, and leaving them
+charged permanently shrank the congestion window until nothing could be sent."
+  (let ((removed nil))
+    (setf (quic-connection-sent-packets conn)
+          (remove-if (lambda (entry)
+                       (when (eq (quic-entry-space entry) space)
+                         (push entry removed)
+                         t))
+                     (quic-connection-sent-packets conn)))
+    (dolist (entry removed)
+      (unless (fifth entry)
+        (decf (quic-connection-bytes-in-flight conn) (or (third entry) 0))))
+    (when (< (quic-connection-bytes-in-flight conn) 0)
+      (setf (quic-connection-bytes-in-flight conn) 0)))
+  (setf (quic-space-loss-detect-time conn space) nil)
+  (when (member space '(:initial :handshake))
+    (setf (quic-connection-pending-crypto-resends conn)
+          (remove-if (lambda (item) (eq (first item) space))
+                     (quic-connection-pending-crypto-resends conn)))))
+
+(defun quic-highest-sent-pn (conn &optional space)
   "Largest packet number we have sent that is still tracked for loss
-recovery, or -1 when nothing is outstanding. The sent-packet list is the
-authority: packet-number counters are per-space, so no single one of them
-bounds an ACK range in every space. Entries without a number are skipped
-rather than allowed to poison the arithmetic of the caller."
+recovery, or -1 when nothing is outstanding. With SPACE, only packets in
+that packet-number space count; without it, every space is scanned."
   (let ((highest -1))
-    (dolist (entry (quic-connection-sent-packets conn))
+    (dolist (entry (if space (quic-space-entries conn space)
+                       (quic-connection-sent-packets conn)))
       (let ((pn (car entry)))
         (when (and (integerp pn) (> pn highest))
           (setf highest pn))))
     highest))
 
-(defun quic-mark-acked (conn ceiling lo hi)
+(defun quic-mark-acked (conn ceiling lo hi &optional space)
   "Mark packets LO..HI acknowledged, clipped to CEILING.
 The sent-packet list is walked, not the range: a peer can claim a range of
 2^62 in three bytes (RFC 9000 19.3.1), and even an ordinary ACK covers
@@ -447,14 +589,17 @@ hundreds of packet numbers once the peer acknowledges late.  Walking the
 range called QUIC-ON-PACKET-ACKED for every number, which does a FIND over
 the in-flight list, so acknowledging was O(range x in-flight) and took
 almost all of the send path's time on a bulk transfer.  Only packets we
-actually sent can be acknowledged, and there are at most a window's worth."
+actually sent can be acknowledged, and there are at most a window's worth.
+With SPACE, only that packet-number space's entries are eligible."
   (let ((top (min hi ceiling))
         (bottom (max 0 lo)))
     (when (<= bottom top)
       (dolist (entry (quic-connection-sent-packets conn))
         (let ((pn (car entry)))
-          (when (and (integerp pn) (<= bottom pn top))
-            (quic-on-packet-acked conn pn)))))))
+          (when (and (integerp pn) (<= bottom pn top)
+                     (or (null space)
+                         (eq (quic-entry-space entry) space)))
+            (quic-on-packet-acked conn pn (quic-entry-space entry))))))))
 
 (defun quic-ack-range-lo (largest first-range)
   "Validate the first ACK range and return its low end. RFC 9000 19.3:
@@ -465,7 +610,7 @@ first_ack_range must not exceed largest_acked."
                            first-range largest)))
   (- largest first-range))
 
-(defun quic-process-ack-ranges (conn data pos range-count ack-end ceiling)
+(defun quic-process-ack-ranges (conn data pos range-count ack-end ceiling &optional space)
   "Process RANGE-COUNT additional ACK ranges from DATA at POS. ACK-END is
 the low end of the previous range. Returns the position after the ranges."
   (dotimes (i range-count pos)
@@ -481,7 +626,7 @@ the low end of the previous range. Returns the position after the ranges."
                                  gap ack-end)))
         (let* ((range-top (- ack-end gap 2))
                (range-bottom (- range-top range-len)))
-          (quic-mark-acked conn ceiling range-bottom range-top)
+          (quic-mark-acked conn ceiling range-bottom range-top space)
           (setf ack-end range-bottom))))))
 
 (defun quic-remembered-send-limits (conn)
@@ -523,8 +668,11 @@ so this is checked before the first early packet goes out."
                     (quic-connection-peer-max-streams-uni conn))))
     (< index limit)))
 
-(defun quic-process-ack-frame (conn data pos)
-  "Process ACK frame starting at POS. Returns new POS after frame."
+(defun quic-process-ack-frame (conn data pos &optional space)
+  "Process ACK frame starting at POS. Returns new POS after frame.
+SPACE selects which packet-number space's sent packets the ACK can
+acknowledge, RTT sample and loss detection; default keeps the original
+all-space/1-RTT behaviour."
   (multiple-value-bind (largest-ack n1) (decode-varint data pos)
     (incf pos n1)
     (multiple-value-bind (ack-delay n2) (decode-varint data pos)
@@ -533,23 +681,23 @@ so this is checked before the first early packet goes out."
         (incf pos n3)
         (multiple-value-bind (first-ack-range n4) (decode-varint data pos)
           (incf pos n4)
-          (let* ((ceiling (quic-highest-sent-pn conn))
+          (let* ((ceiling (quic-highest-sent-pn conn space))
                  (range-bottom (quic-ack-range-lo largest-ack first-ack-range)))
-            (quic-mark-acked conn ceiling range-bottom largest-ack)
+            (quic-mark-acked conn ceiling range-bottom largest-ack space)
             ;; RTT and congestion react to the new largest acked.
-            (quic-update-rtt conn ack-delay)
+            (quic-update-rtt conn ack-delay space)
             (quic-on-congestion-event conn)
             (quic-on-congestion-space-available conn)
             (setf pos (quic-process-ack-ranges
-                       conn data pos range-count range-bottom ceiling)))
+                       conn data pos range-count range-bottom ceiling space)))
           ;; Loss detection runs on every ACK (RFC 9002 sec 6): react
           ;; here too, or losses found first by an ACK would vanish
           ;; silently when the timer later finds nothing to retransmit.
           (multiple-value-bind (lost eliciting)
-              (quic-detect-lost-packets conn)
+              (quic-detect-lost-packets conn space)
             (when (and lost eliciting)
-              (quic-react-to-loss conn lost))
-            (quic-rearm-loss-timer conn))
+              (quic-react-to-loss conn lost (or space :1rtt)))
+            (quic-rearm-loss-timer conn space))
           ;; An ACK is the moment the congestion window opens.  Waiting for
           ;; the 25 ms maintenance tick to use it capped a bulk body at one
           ;; piece per tick: the pump sees its piece still in the send queue
@@ -675,14 +823,16 @@ sub-second loss/RTT timing.)"
   (floor (* (get-internal-real-time) 1000000)
          internal-time-units-per-second))
 
-(defun quic-update-rtt (conn ack-delay)
+(defun quic-update-rtt (conn ack-delay &optional space)
   "Update RTT estimates from an ACK with ACK-DELAY (microseconds).
 An RTT sample needs the send time of the packet the ACK newly acknowledges
 (RFC 9002 sec 5.1). Before the first ack-eliciting send there is none, and
 treating the missing timestamp as time zero produced a sample as large as
 the current clock: that inflated srtt into the seconds, so the loss delay
-(3 * srtt) and the PTO never expired and no packet was ever declared lost."
-  (let ((sent (quic-connection-last-ack-eliciting-sent conn)))
+(3 * srtt) and the PTO never expired and no packet was ever declared lost.
+SPACE selects the packet-number space whose last send timestamp is the
+sample; the default is the original 1-RTT slot."
+  (let ((sent (quic-space-last-ack-eliciting-sent conn (or space :1rtt))))
     (when (numberp sent)
       (let* ((latest-rtt (- (quic-current-time-us) sent))
              (adj-rtt (max 0 (- latest-rtt ack-delay))))
@@ -727,30 +877,100 @@ packet whose last 16 bytes match a reset token from NEW_CONNECTION_ID
         (when (and (getf e :token) (equalp (getf e :token) tail))
           (return t))))))
 
+(defun quic-note-connection-error (conn format-control &rest args)
+  "Record a fatal connection or handshake error on CONN and notify its protocol.
+The first recorded condition wins so a later generic close does not hide the
+real cause. Returns the condition."
+  (let ((condition
+          (or (quic-connection-error conn)
+              (setf (quic-connection-error conn)
+                    (make-condition 'simple-error
+                                    :format-control format-control
+                                    :format-arguments args)))))
+    (let ((hook (quic-stream-protocol-connection-error
+                 (quic-connection-negotiated-alpn conn))))
+      (when hook
+        (ignore-errors (funcall hook conn condition))))
+    condition))
+
+(defun quic-note-stateless-reset (conn)
+  "Record that the peer sent a Stateless Reset and enter :closing."
+  (quic-log :warn "Received Stateless Reset from peer")
+  (setf (quic-connection-state conn) :closing)
+  (quic-note-connection-error conn "QUIC Stateless Reset received from peer")
+  t)
+
+(defun quic-parse-close-frame-prefix (data)
+  "Best-effort parse of a leading CONNECTION_CLOSE frame in DATA.
+Returns (values error-code reason-string) or NIL when DATA does not begin
+with a complete transport/application close frame header."
+  (when (and (vectorp data) (plusp (length data)))
+    (handler-case
+        (let ((ftype (aref data 0))
+              (pos 1))
+          (cond
+            ((= ftype #x1c)
+             (multiple-value-bind (code n1) (decode-varint data pos)
+               (incf pos n1)
+               (multiple-value-bind (ftype2 n2) (decode-varint data pos)
+                 (declare (ignore ftype2))
+                 (incf pos n2)
+                 (multiple-value-bind (rlen n3) (decode-varint data pos)
+                   (incf pos n3)
+                   (let ((reason (if (and (<= (+ pos rlen) (length data))
+                                          (plusp rlen))
+                                     (map 'string #'code-char
+                                          (subseq data pos (+ pos rlen)))
+                                     "")))
+                     (values code reason))))))
+            ((= ftype #x1d)
+             (multiple-value-bind (code n1) (decode-varint data pos)
+               (incf pos n1)
+               (multiple-value-bind (rlen n2) (decode-varint data pos)
+                 (incf pos n2)
+                 (let ((reason (if (and (<= (+ pos rlen) (length data))
+                                        (plusp rlen))
+                                   (map 'string #'code-char
+                                        (subseq data pos (+ pos rlen)))
+                                   "")))
+                   (values code reason)))))
+            (t nil)))
+      (error () nil))))
+
 (defun quic-handle-stateless-reset (conn bytes)
   "Close the connection after a Stateless Reset from the peer."
   (when (quic-stateless-reset-p conn bytes)
-    (quic-log :warn "Received Stateless Reset from peer")
-    (setf (quic-connection-state conn) :closing)
+    (quic-note-stateless-reset conn)
     t))
 
 (defun quic-note-close-in-payload (conn data label)
   "Best-effort abort: a leading CONNECTION_CLOSE frame (0x1c/0x1d are
 single-byte varints; our aborts send it standalone in Initial space)
-moves CONN to :closing. Returns T if found."
+moves CONN to :closing and records the peer's error. Returns T if found."
   (when (and (> (length data) 0) (member (aref data 0) '(#x1c #x1d)))
     (setf (quic-connection-state conn) :closing)
-    (quic-log :warn "~A: peer CONNECTION_CLOSE, closing" label)
+    (multiple-value-bind (code reason) (quic-parse-close-frame-prefix data)
+      (quic-log :warn "~A: peer CONNECTION_CLOSE (code ~A~@[ ~S~]), closing"
+                label code reason)
+      (quic-note-connection-error
+       conn "QUIC peer CONNECTION_CLOSE (error code ~A~@[: ~A~])" code reason))
     t))
 
-(defun quic-on-packet-acked (conn pn)
-  "Handle acknowledgment of packet PN. Sent entry: (pn time-sent size frames acked)."
-  (let ((sent (find pn (quic-connection-sent-packets conn) :key #'car)))
+(defun quic-on-packet-acked (conn pn &optional space)
+  "Handle acknowledgment of packet PN. Sent entry:
+\(pn time-sent size frames acked space). With SPACE only an entry from
+that packet-number space matches; the default keeps the original lookup."
+  (let ((sent (find-if (lambda (entry)
+                         (and (eql (car entry) pn)
+                              (or (null space)
+                                  (eq (quic-entry-space entry) space))))
+                       (quic-connection-sent-packets conn))))
 
     (when (and sent (not (fifth sent)))
       (setf (fifth sent) t)
-      (setf (quic-connection-largest-acked-pn conn)
-            (max (quic-connection-largest-acked-pn conn) pn))
+      (let ((entry-space (quic-entry-space sent)))
+        (setf (quic-space-largest-acked-pn conn entry-space)
+              (max (quic-space-largest-acked-pn conn entry-space) pn)))
       (setf (quic-connection-pto-count conn) 0)
       ;; HANDSHAKE_DONE confirmed: clear the server resend flag.
       (when (and (eq (quic-connection-role conn) :server)
@@ -766,35 +986,52 @@ moves CONN to :closing. Returns T if found."
         ;; Check if this was a PMTUD probe
         (quic-pmtud-probe-acked conn pn)))))
 
-(defun quic-detect-lost-packets (conn)
+(defun quic-detect-lost-packets (conn &optional space)
   "Detect lost packets and drop them from sent-packets.
 Returns (values lost-packets eliciting-p): LOST-PACKETS is a list of
-\(pn frames) for lost (not merely acked) packets, ELICITING-P is true
-when any of them was ack-eliciting (only those cut cwnd, RFC 9002)."
+\(pn frames space) for lost (not merely acked) packets, ELICITING-P is
+true when any of them was ack-eliciting (only those cut cwnd, RFC 9002).
+With SPACE only entries in that space are examined. Loss thresholds and
+largest-acked packet numbers are read per space: packet numbers restart
+in every space (RFC 9000 12.3).
+
+RFC 9002 6.1: a packet is only declared lost once some packet sent after
+it has been acknowledged (or it is three packet numbers behind the largest
+acknowledged one).  Declaring every old unacknowledged packet lost without
+any ACK turned a single lost ACK into an endless retransmission loop: each
+retransmission aged out and was sent again before its own ACK could arrive."
   (let* ((now (quic-current-time-us))
          (delay-ack (* 3 (quic-connection-smoothed-rtt conn)))
          (loss-delay (max (* 2 delay-ack) (* 1/8 1000000)))
-         (lost-pn-threshold (- (quic-connection-largest-acked-pn conn) 3))
          (lost nil)
          (removed nil)
          (eliciting nil))
     (setf (quic-connection-sent-packets conn)
           (remove-if
            (lambda (entry)
-             (destructuring-bind (pn time-sent size frames acked) entry
-               (when (or acked
-                         (and (> loss-delay 0) (> (- now time-sent) loss-delay))
-                         (< pn lost-pn-threshold))
-                 (push pn removed)
-                 (unless acked
-                   ;; Lost bytes leave flight (retransmits re-add their own).
-                   (decf (quic-connection-bytes-in-flight conn) (or size 0))
-                   (when (< (quic-connection-bytes-in-flight conn) 0)
-                     (setf (quic-connection-bytes-in-flight conn) 0))
-                   (when (quic-frames-ack-eliciting-p frames)
-                     (setf eliciting t))
-                   (push (list pn frames) lost))
-                 t)))
+             (destructuring-bind (pn time-sent size frames acked
+                                  &optional (entry-space :1rtt)) entry
+               (if (and space (not (eq entry-space space)))
+                   nil
+                   (let* ((largest-acked
+                            (quic-space-largest-acked-pn conn entry-space))
+                          (lost-pn-threshold (- largest-acked 3)))
+                     (when (or acked
+                               (and (> largest-acked -1)
+                                    (< pn largest-acked)
+                                    (or (<= pn lost-pn-threshold)
+                                        (and (> loss-delay 0)
+                                             (> (- now time-sent) loss-delay)))))
+                       (push pn removed)
+                       (unless acked
+                         ;; Lost bytes leave flight (retransmits re-add their own).
+                         (decf (quic-connection-bytes-in-flight conn) (or size 0))
+                         (when (< (quic-connection-bytes-in-flight conn) 0)
+                           (setf (quic-connection-bytes-in-flight conn) 0))
+                         (when (quic-frames-ack-eliciting-p frames)
+                           (setf eliciting t))
+                         (push (list pn frames entry-space) lost))
+                       t)))))
            (quic-connection-sent-packets conn)))
     ;; Notify PMTUD of removed packets
     (dolist (pn removed)
@@ -803,7 +1040,7 @@ when any of them was ack-eliciting (only those cut cwnd, RFC 9002)."
 
 (defun quic-frames-ack-eliciting-p (frames)
   "True when FRAMES holds an ack-eliciting frame (anything but ACK/PADDING)."
-  (dolist (frame frames nil)
+  (dolist (frame (quic-normalized-frames frames) nil)
     (let ((ftype (quic-frame-type-of frame)))
       (when (and ftype (not (member ftype '(#x00 #x02 #x03))))
         (return t)))))
@@ -824,9 +1061,13 @@ when any of them was ack-eliciting (only those cut cwnd, RFC 9002)."
       (error (c) (declare (ignore c)) nil))))
 
 (defun quic-frame-retransmittable-p (frame)
-  "False for ACK, PADDING and CRYPTO frames, which are never retransmitted."
+  "False for PADDING (#x00), PING (#x01), ACK (#x02), ACK_ECN (#x03),
+CRYPTO (#x06) and DATAGRAM (#x30). PING carries no stream state to recover
+(and a padded PMTUD probe must not be re-queued as a full-size control
+frame when it is declared lost), CRYPTO is retransmitted in its own packet
+number space, and DATAGRAM is unreliable (RFC 9220 section 4)."
   (let ((ftype (quic-frame-type-of frame)))
-    (and ftype (not (member ftype '(#x00 #x02 #x03 #x06))))))
+    (and ftype (not (member ftype '(#x00 #x01 #x02 #x03 #x06 #x30 #x31))))))
 
 (defun quic-frames-include-close-p (frames)
   "True when FRAMES holds a CONNECTION_CLOSE of either type."
@@ -837,11 +1078,20 @@ when any of them was ack-eliciting (only those cut cwnd, RFC 9002)."
       (return t))))
 
 (defun quic-note-peer-close (conn frames)
-  "Enter closing state when the peer sent CONNECTION_CLOSE."
-  (when (and (quic-frames-include-close-p frames)
-             (not (eq (quic-connection-state conn) :closing)))
-    (quic-log :info "Peer closed connection, draining")
-    (setf (quic-connection-state conn) :closing)))
+  "Enter closing state when the peer sent CONNECTION_CLOSE and record why."
+  (let ((close (find-if (lambda (frame)
+                          (and (consp frame)
+                               (member (car frame)
+                                       '(:connection-close
+                                         :connection-close-app))))
+                        frames)))
+    (when close
+      (quic-note-connection-error conn
+                                  "QUIC peer CONNECTION_CLOSE (error code ~A)"
+                                  (second close))
+      (when (not (eq (quic-connection-state conn) :closing))
+        (quic-log :info "Peer closed connection, draining")
+        (setf (quic-connection-state conn) :closing)))))
 
 (defun quic-retransmit-frames (conn frames)
   "Re-queue lost FRAMES (raw frame vectors) and flush once."
@@ -850,21 +1100,43 @@ when any of them was ack-eliciting (only those cut cwnd, RFC 9002)."
       (quic-queue-frame conn frame)))
   (quic-flush-send-queue conn))
 
-(defun quic-retransmit-lost (conn lost)
-  "Retransmit frames of LOST ((pn frames) ...) entries in one flush."
+(defun quic-retransmit-space-frames (conn space frames)
+  "Re-send FRAMES in packet-number SPACE as one new packet on CONN."
+  (let* ((sender (if (eq (quic-connection-role conn) :client)
+                     'quic-client-send-space-frames
+                     'quic-server-send-space-frames)))
+    (funcall (symbol-function sender) conn space frames)))
+
+(defun quic-retransmit-lost (conn lost &optional space)
+  "Retransmit frames of LOST ((pn frames [space]) ...) entries.
+1-RTT frames go through the normal send queue; Initial and Handshake
+packets are rebuilt in their own packet-number space with fresh packet
+numbers, since their CRYPTO frames are not generic retransmittable frames."
   (let ((all nil))
     (dolist (entry lost)
-      (dolist (frame (second entry))
-        (push frame all)))
-    (quic-retransmit-frames conn (nreverse all))))
+      (let* ((frames (second entry))
+             (entry-space (or (third entry) space :1rtt)))
+        (if (eq entry-space :1rtt)
+            (dolist (frame (quic-normalized-frames frames))
+              (when (quic-frame-retransmittable-p frame)
+                (push frame all)))
+            (when frames
+              (quic-retransmit-space-frames conn entry-space frames)))))
+    (when all
+      (quic-retransmit-frames conn (nreverse all)))))
 
-(defun quic-rearm-loss-timer (conn)
-  "Re-arm the loss timer while unacked packets remain, else clear it."
-  (setf (quic-connection-loss-detect-time conn)
-        (when (quic-connection-sent-packets conn)
-          (+ (quic-current-time-us) (quic-get-pto-timeout conn)))))
+(defun quic-rearm-loss-timer (conn &optional space)
+  "Re-arm the loss timer while unacked packets remain, else clear it.
+With SPACE only that space's timer is updated; without it all spaces
+are updated."
+  (if space
+      (setf (quic-space-loss-detect-time conn space)
+            (when (quic-space-unacked-entries conn space)
+              (+ (quic-current-time-us) (quic-get-pto-timeout conn))))
+      (dolist (sp '(:initial :handshake :1rtt))
+        (quic-rearm-loss-timer conn sp))))
 
-(defun quic-react-to-loss (conn lost)
+(defun quic-react-to-loss (conn lost &optional space)
   "React to detected loss: cut cwnd (RFC 9002) and retransmit frames."
   (setf (quic-connection-slow-start-threshold conn)
         (max (* 2 (quic-connection-max-packet-size conn))
@@ -878,18 +1150,105 @@ when any of them was ack-eliciting (only those cut cwnd, RFC 9002)."
             (length lost) (mapcar #'car lost)
             (quic-connection-congestion-window conn)
             (quic-connection-bytes-in-flight conn))
-  (quic-retransmit-lost conn lost))
+  (quic-retransmit-lost conn lost space))
 
-(defun quic-on-loss-detection-timeout (conn)
+(defun quic-take-probe-batch (conn)
+  "Take at most one packet's worth of queued frames for a PTO probe.
+Unlike QUIC-TAKE-SENDABLE-BATCH this ignores the congestion window: RFC 9002
+section 6.2.4 requires a probe even when no congestion window is available.
+Only frames that fit in one packet are taken; the rest stay queued."
+  (let ((room (- (quic-connection-max-packet-size conn) 40))
+        (batch nil))
+    (loop for frame in (quic-frames-in-send-order
+                        (quic-connection-send-queue conn))
+          for size = (length frame)
+          while (> room 0)
+          when (<= size room)
+            do (push frame batch)
+               (decf room size))
+    (nreverse batch)))
+
+(defun quic-flush-pto-probe (conn)
+  "Send one 1-RTT PTO probe packet, bypassing the congestion window.
+Prefer untaken queued data, as RFC 9002 6.2.4 asks; when the queue is empty
+or holds nothing that fits, retransmit the oldest unacknowledged packet's
+retransmittable frames, or a PING. Returns the sent packet number or NIL."
+  (bt:with-lock-held ((quic-connection-send-lock conn))
+    (let ((batch (quic-take-probe-batch conn)))
+      (if batch
+          (let ((payload (reduce (lambda (a b) (quic-cat a b)) batch)))
+            (if (%quic-send-1rtt-packet-unlocked conn payload batch nil t)
+                (progn
+                  (setf (quic-connection-send-queue conn)
+                        (quic-drop-frames (quic-connection-send-queue conn)
+                                          batch))
+                  t)
+                (progn
+                  (setf (quic-connection-send-queue conn)
+                        (append (reverse batch)
+                                (quic-connection-send-queue conn)))
+                  nil)))
+          (let* ((entries (quic-space-unacked-entries conn :1rtt))
+                 (newest (first entries))
+                 (raw (and newest (fourth newest)))
+                 (frames (remove-if-not #'quic-frame-retransmittable-p
+                                        (quic-normalized-frames raw))))
+            (if frames
+                (let ((payload (reduce (lambda (a b) (quic-cat a b)) frames)))
+                  (and (%quic-send-1rtt-packet-unlocked
+                        conn payload frames nil t)
+                       t))
+                (and (%quic-send-1rtt-packet-unlocked
+                      conn (quic-ping-frame) (list (quic-ping-frame))
+                      nil t)
+                     t)))))))
+
+(defun quic-send-pto-probe (conn space)
+  "Send one probe in SPACE for PTO recovery.
+For 1-RTT this bypasses the congestion window (RFC 9002 6.2.4) and prefers
+queued new data; Initial/Handshake rebuild their CRYPTO packet."
+  (let* ((entries (quic-space-unacked-entries conn space))
+         ;; Entries are newest-first. Probe the newest unacknowledged packet
+         ;; (tail loss probe): the oldest one may already have reached the
+         ;; peer with only its ACK lost, and resending it forever would leave
+         ;; a newer lost packet (e.g. the tail of a handshake flight) behind.
+         (newest (first entries))
+         (frames (and newest (fourth newest))))
+    (cond
+      ((member space '(:initial :handshake))
+       (quic-retransmit-space-frames conn space
+                                    (or frames (list (quic-ping-frame)))))
+      ((eq space :1rtt)
+       (quic-flush-pto-probe conn)))))
+
+(defun quic-on-loss-detection-timeout (conn &optional space)
   "Handle loss detection timer firing: retransmit lost frames.
-Congestion control reacts only to ack-eliciting loss (RFC 9002)."
-  (multiple-value-bind (lost eliciting)
-      (quic-detect-lost-packets conn)
-    (when (and lost eliciting)
-      ;; Check for blackhole
-      (quic-check-blackhole conn (mapcar #'car lost))
-      (quic-react-to-loss conn lost))
-    (quic-rearm-loss-timer conn)))
+Congestion control reacts only to ack-eliciting loss (RFC 9002).
+With SPACE only that space's packets are processed; without it every
+space with an expired timer is handled."
+  (let ((spaces (if space (list space) '(:initial :handshake :1rtt))))
+    (dolist (sp spaces)
+      (let ((due (quic-space-loss-detect-time conn sp))
+            (lost nil)
+            (eliciting nil))
+        (when (and due (> due (quic-current-time-us)))
+          ;; Caller may be old-style with no explicit space; only fire due ones.
+          (setf due nil))
+        (when due
+          (multiple-value-setq (lost eliciting)
+            (quic-detect-lost-packets conn sp))
+          (when lost
+            (when eliciting
+              (quic-check-blackhole conn (mapcar #'car lost)))
+            (if eliciting
+                (quic-react-to-loss conn lost sp)
+                (quic-retransmit-lost conn lost sp)))
+          ;; PTO fires when no packet was old enough to be declared lost yet.
+          (unless lost
+            (when (quic-space-unacked-entries conn sp)
+              (incf (quic-connection-pto-count conn))
+              (quic-send-pto-probe conn sp)))
+          (quic-rearm-loss-timer conn sp))))))
 
 (defun quic-on-congestion-space-available (conn)
   "Called when congestion window allows sending. RFC 9002 sec 7."
@@ -928,26 +1287,29 @@ Congestion control reacts only to ack-eliciting loss (RFC 9002)."
        (setf (quic-connection-congestion-window conn)
              (min (quic-connection-congestion-window conn) 32768)))))
 
-(defun quic-record-sent-packet (conn pn size frames &optional (ack-eliciting t))
-  "Record that we sent packet PN with SIZE bytes and FRAMES.
+(defun quic-record-sent-packet (conn pn size frames &optional (ack-eliciting t)
+                                                         (space :1rtt))
+  "Record that we sent packet PN with SIZE bytes and FRAMES in SPACE.
 
 ACK-ELICITING nil means the peer never acknowledges this packet, so it is
 not in flight: recording it would leave bytes-in-flight that no ACK can
 ever release, and one ACK-only packet per received datagram is enough to
-spend a whole congestion window that way."
+spend a whole congestion window that way.
+FRAMES is the list of raw frames the packet carried, or one frame vector.
+SPACE is :initial, :handshake or :1rtt; packet numbers and loss timers are
+tracked per space (RFC 9000 section 12.3, RFC 9002 section 6)."
   (when ack-eliciting
-    (push (list pn (quic-current-time-us) size frames nil)
-          (quic-connection-sent-packets conn))
-    (incf (quic-connection-bytes-in-flight conn) size)
-    ;; RTT samples use the last ack-eliciting send (RFC 9002 sec 5.1);
-    ;; ACK-only sends must not move it (they collapsed srtt to ~0).
-    (when (quic-frames-ack-eliciting-p (if (and (consp frames) (vectorp (car frames)))
-                                           frames
-                                           (list frames)))
-      (setf (quic-connection-last-ack-eliciting-sent conn) (quic-current-time-us)))
-    (unless (quic-connection-loss-detect-time conn)
-      (setf (quic-connection-loss-detect-time conn)
-            (+ (quic-current-time-us) (quic-get-pto-timeout conn)))))
+    (let ((now (quic-current-time-us)))
+      (push (list pn now size frames nil space)
+            (quic-connection-sent-packets conn))
+      (incf (quic-connection-bytes-in-flight conn) size)
+      ;; RTT samples use the last ack-eliciting send (RFC 9002 sec 5.1);
+      ;; ACK-only sends must not move it (they collapsed srtt to ~0).
+      (when (quic-frames-ack-eliciting-p frames)
+        (setf (quic-space-last-ack-eliciting-sent conn space) now))
+      (unless (quic-space-loss-detect-time conn space)
+        (setf (quic-space-loss-detect-time conn space)
+              (+ now (quic-get-pto-timeout conn))))))
   t)
 
 ;;; Flow control enforcement (RFC 9000 sec 4 + 10)
@@ -1065,26 +1427,79 @@ saw (completed=1000, failed=16 on every run). Ten thousand is still a
 bounded table and well past a connection's useful life.")
 
 (defun quic-check-flow-control (conn)
-  "Check if we need to send MAX_DATA / MAX_STREAM_DATA updates to peer."
-  (let ((send-space (- (quic-connection-max-data-sent conn)
-                       (quic-connection-data-received conn))))
-    (when (and (< send-space 2048)
-               (< (quic-connection-max-data-sent conn) *quic-max-recv-data*))
-      (let ((new-max (min *quic-max-recv-data*
-                          (+ (quic-connection-max-data-sent conn) 1048576))))
-        (setf (quic-connection-max-data-sent conn) new-max)
-        (quic-send-max-data conn new-max)))))
+  "Check if we need to send MAX_DATA updates to peer.
+
+The limit slides forward as the application consumes bytes, so a window
+bounds the unconsumed bytes in memory instead of capping the total size of a
+connection's streams.  The unconsumed span is itself bounded by
+*QUIC-MAX-RECV-DATA*."
+  (let* ((limit (quic-connection-max-data-sent conn))
+         (consumed (quic-connection-data-consumed conn))
+         ;; The trigger is the wire room actually left to the peer, not the
+         ;; room calculated from what the application consumed: bytes sitting
+         ;; in a partial HTTP/3 frame are received but not consumed yet, and
+         ;; the peer can stall on a chunk larger than the wire room while
+         ;; LIMIT - CONSUMED still looks comfortable.  The new limit is still
+         ;; capped by what has been consumed plus the receive ceiling.
+         ;; DATA_BLOCKED tells us the peer spent the window even if our own
+         ;; received counter lags (e.g. synthetic frames or lost accounting),
+         ;; so the used offset is the larger of received and consumed.
+         (wire-room (- limit (max (quic-connection-data-received conn)
+                                  consumed))))
+    (when (and (< wire-room 2048)
+               (< wire-room *quic-max-recv-data*))
+      (let ((new-max (min (+ limit 1048576)
+                          (+ consumed *quic-max-recv-data*))))
+        (when (> new-max limit)
+          (setf (quic-connection-max-data-sent conn) new-max)
+          (quic-send-max-data conn new-max))))))
 
 (defun quic-check-stream-flow-control (conn stream)
-  "Check if we need to send MAX_STREAM_DATA update for STREAM."
+  "Check if we need to send MAX_STREAM_DATA update for STREAM.
+Like MAX_DATA, the per-stream window moves with consumption and keeps at most
+*QUIC-MAX-RECV-STREAM-DATA* bytes unconsumed."
   (let* ((stream-id (quic-stream-id stream))
-         (recv-used (quic-stream-recv-offset stream))
-         (recv-win (quic-stream-recv-window stream)))
-    (when (and (< (- recv-win recv-used) 2048)
-               (< recv-win *quic-max-recv-stream-data*))
-      (let ((new-max (min *quic-max-recv-stream-data* (+ recv-win 1048576))))
-        (setf (quic-stream-recv-window stream) new-max)
-        (quic-send-max-stream-data conn stream-id new-max)))))
+         (consumed (quic-stream-recv-consumed stream))
+         (recv-win (quic-stream-recv-window stream))
+         (wire-room (- recv-win (max (quic-stream-recv-offset stream)
+                                     consumed))))
+    (when (and (< wire-room 2048)
+               (< wire-room *quic-max-recv-stream-data*))
+      (let ((new-max (min (+ recv-win 1048576)
+                          (+ consumed *quic-max-recv-stream-data*))))
+        (when (> new-max recv-win)
+          (setf (quic-stream-recv-window stream) new-max)
+          (quic-send-max-stream-data conn stream-id new-max))))))
+
+(defun %quic-stream-advance-consumed (conn stream target)
+  "Advance STREAM's consumed offset to TARGET, opening flow-control windows."
+  (let ((old (quic-stream-recv-consumed stream)))
+    (when (> target old)
+      (incf (quic-connection-data-consumed conn) (- target old))
+      (setf (quic-stream-recv-consumed stream) target)
+      (quic-check-flow-control conn)
+      (quic-check-stream-flow-control conn stream)
+      t)))
+
+(defun quic-consume-stream-data (conn stream-id consumed-offset)
+  "Record that the application consumed STREAM-ID up to CONSUMED-OFFSET.
+Clamped to the contiguous prefix received on the stream so a caller cannot
+open credit for bytes that never arrived; advances the stream and connection
+windows as space runs low."
+  (let ((stream (quic-get-stream conn stream-id)))
+    (when stream
+      (let ((target (min consumed-offset
+                         (quic-stream-contiguous stream))))
+        (%quic-stream-advance-consumed conn stream target)))))
+
+(defun quic-discard-stream-data (conn stream)
+  "Return flow-control credit for every byte received on STREAM.
+Called when a stream is reset or abandoned: bytes buffered for a response
+nobody will read must not keep the connection window shut."
+  (when stream
+    (let ((target (max (quic-stream-recv-consumed stream)
+                       (quic-stream-recv-offset stream))))
+      (%quic-stream-advance-consumed conn stream target))))
 
 (defun quic-send-max-data (conn max-data)
   "Queue MAX_DATA frame."
@@ -1113,8 +1528,14 @@ bounded table and well past a connection's useful life.")
 (defun quic-pmtud-should-probe-p (conn)
   "True when we are in a state where a PMTUD probe is the right thing to try.
 Not once a size is outstanding, an increase is confirmed, a black hole was
-seen, the path is send-blocked, or we have no RTT sample to reason with."
-  (and (null (quic-connection-pmtud-probe-size conn))
+seen, the path is send-blocked, or we have no RTT sample to reason with.
+Probes need established 1-RTT application keys: during the handshake the
+control/data flight is still fragile and a probe competes with it (and its
+loss looks like handshake loss to the blackhole detector)."
+  (and (member (quic-connection-state conn) '(:1rtt :confirmed))
+       (quic-connection-app-key conn)
+       (quic-connection-udp-socket conn)
+       (null (quic-connection-pmtud-probe-size conn))
        (not (quic-connection-mtu-increase-confirmed conn))
        (not (quic-connection-black-hole-detected conn))
        (not (quic-connection-send-blocked conn))
@@ -1271,7 +1692,8 @@ again and its send buffer can be released."
       (setf (quic-stream-state stream) :reset-sent
             (quic-stream-send-buffer stream)
             (make-array 0 :element-type '(unsigned-byte 8)
-                        :adjustable t :fill-pointer 0)))
+                        :adjustable t :fill-pointer 0))
+      (quic-discard-stream-data conn stream))
     (let ((frame (quic-cat (encode-varint #x04)
                            (encode-varint stream-id)
                            (encode-varint error-code)
@@ -1313,7 +1735,17 @@ on it (RFC 9000 section 3.5)."
         (let ((stream (gethash stream-id (quic-connection-streams conn))))
           (when stream
             (setf (quic-stream-state stream) :reset
-                  (quic-stream-receive-error stream) error-code)))
+                  (quic-stream-receive-error stream) error-code)
+            (quic-discard-stream-data conn stream))
+          (let ((condition
+                  (make-condition 'simple-error
+                                  :format-control "QUIC stream ~A reset by peer (error code ~A)"
+                                  :format-arguments (list stream-id error-code)))
+                (hook (quic-stream-protocol-stream-reset
+                       (quic-connection-negotiated-alpn conn))))
+            (when hook
+              (ignore-errors
+                (funcall hook conn stream-id error-code condition)))))
         (values pos :reset-stream)))))
 
 ;;; STOP_SENDING (RFC 9000 sec 3.5)
@@ -1917,9 +2349,14 @@ vanish silently instead of closing."
         (quic-send-connection-close conn +quic-flow-control-error+ 0
                                     "stream data exceeds flow control limit")
         (return-from quic-process-stream-frame (values p nil)))
-      (quic-stream-append stream stream-offset stream-data)
+      (let ((old-end (quic-stream-recv-offset stream)))
+        (quic-stream-append stream stream-offset stream-data)
+        ;; Connection flow control counts each stream's highest offset, not
+        ;; every frame: a retransmitted or overlapping frame adds nothing.
+        (let ((delta (- (quic-stream-recv-offset stream) old-end)))
+          (when (plusp delta)
+            (incf (quic-connection-data-received conn) delta))))
       (quic-note-stream-progress conn stream stream-id)
-      (incf (quic-connection-data-received conn) (length stream-data))
       (quic-check-flow-control conn)
       (quic-check-stream-flow-control conn stream)
       (unless (quic-stream-handle-fin conn stream stream-id stream-offset
@@ -2030,17 +2467,18 @@ post-handshake). Derives the resumption PSK for the Phase-1 check."
       (incf pos reason-len))
     (values pos (list :connection-close-app error-code))))
 
-(defun quic-process-one-frame (conn data pos)
+(defun quic-process-one-frame (conn data pos &optional space)
   "Decode and dispatch the frame at POS. Returns (values new-pos result).
 The handler sees the position after the type varint, which is not always
 one byte: skipping only the type byte desynchronises the rest of the
-payload."
+payload. SPACE is the packet-number space the containing packet belongs
+to, used for ACKs."
   (multiple-value-bind (frame-type n) (decode-varint data pos)
     (multiple-value-bind (new-pos frame-result)
-        (quic-dispatch-frame conn data (+ pos n) frame-type)
+        (quic-dispatch-frame conn data (+ pos n) frame-type space)
       (values new-pos frame-result))))
 
-(defun quic-process-frames (conn data)
+(defun quic-process-frames (conn data &optional space)
   "Process all frames in decrypted payload DATA. Returns (values frame-types
 end-pos). A frame that cannot be parsed is a connection error of type
 FRAME_ENCODING_ERROR (RFC 9000 section 19): we close that connection and
@@ -2051,15 +2489,19 @@ and tests can assert that a well-formed payload is consumed exactly."
     (loop while (< pos (length data))
           do (handler-case
                  (multiple-value-bind (new-pos frame-result)
-                     (quic-process-one-frame conn data pos)
+                     (quic-process-one-frame conn data pos space)
                    (setf pos new-pos)
                    (when frame-result (push frame-result result)))
                (quic-frame-error (c)
                  (quic-log :warn "Frame error at ~A/~A, payload ~{~2,'0X~^ ~}: ~A - closing FRAME_ENCODING_ERROR"
                            pos (length data)
                            (quic-hex-head data 32) c)
-                 (quic-send-connection-close conn +quic-frame-encoding-error+ 0
-                                              "frame encoding error")
+                 (setf (quic-connection-state conn) :closing)
+                 (quic-note-connection-error
+                  conn "QUIC FRAME_ENCODING_ERROR: ~A" c)
+                 (ignore-errors
+                   (quic-send-connection-close conn +quic-frame-encoding-error+ 0
+                                               "frame encoding error"))
                  (return-from quic-process-frames (values (nreverse result) pos)))))
     (values (nreverse result) pos)))
 
@@ -2106,13 +2548,14 @@ and tests can assert that a well-formed payload is consumed exactly."
         (quic-validate-ecn conn ect0 ect1 ce)
         (+ pos n1 n2 n3)))))
 
-(defun quic-control-ack (conn data pos)
+(defun quic-control-ack (conn data pos &optional space)
   "Handle ACK (0x02). Returns (values new-pos :ack)."
-  (values (quic-process-ack-frame conn data pos) :ack))
+  (values (quic-process-ack-frame conn data pos space) :ack))
 
-(defun quic-control-ack-ecn (conn data pos)
+(defun quic-control-ack-ecn (conn data pos &optional space)
   "Handle ACK_ECN (0x03). Returns (values new-pos :ack)."
-  (values (quic-process-ack-ecn conn data (quic-process-ack-frame conn data pos))
+  (values (quic-process-ack-ecn conn data
+                                 (quic-process-ack-frame conn data pos space))
           :ack))
 
 (defun quic-process-max-data (conn data pos)
@@ -2125,11 +2568,11 @@ shrink a send window mid-connection."
           (max (quic-connection-max-data-received conn) max-data))
     (values (+ pos n1) :max-data)))
 
-(defun quic-process-control-frame (conn data pos frame-type)
+(defun quic-process-control-frame (conn data pos frame-type &optional space)
   "Process a non-STREAM/non-CRYPTO control frame. Returns (values new-pos result)."
   (cond
-    ((= frame-type #x02) (quic-control-ack conn data pos))
-    ((= frame-type #x03) (quic-control-ack-ecn conn data pos))
+    ((= frame-type #x02) (quic-control-ack conn data pos space))
+    ((= frame-type #x03) (quic-control-ack-ecn conn data pos space))
     ((= frame-type #x01) (values pos :ping))
     ((= frame-type #x1c) (quic-process-connection-close data pos))
     ((= frame-type #x1d) (quic-process-connection-close-app data pos))
@@ -2159,18 +2602,18 @@ shrink a send window mid-connection."
     (t (error 'quic-frame-error
               :reason (format nil "unknown frame type #x~X" frame-type)))))
 
-(defun quic-dispatch-frame (conn data pos frame-type)
+(defun quic-dispatch-frame (conn data pos frame-type &optional space)
   "Dispatch a single frame to its handler. Returns (values new-pos result-or-nil)."
   (cond
     ((and (>= frame-type #x08) (<= frame-type #x0f))
      (quic-process-stream-frame conn data pos frame-type))
     ((= frame-type #x06)
      (quic-process-crypto-frame conn data pos))
-    (t (quic-process-control-frame conn data pos frame-type))))
+    (t (quic-process-control-frame conn data pos frame-type space))))
 
-(defun quic-recv-stream-data (conn data)
-  "Process incoming frames. Returns list of frame types."
-  (quic-process-frames conn data))
+(defun quic-recv-stream-data (conn data &optional (space :1rtt))
+  "Process incoming frames in packet-number SPACE. Returns list of frame types."
+  (quic-process-frames conn data space))
 
 (defvar *quic-max-crypto-stream-length* 1048576
   "Ceiling on the bytes a peer may put on one CRYPTO stream, at any encryption
@@ -2189,6 +2632,16 @@ and the offset is attacker-chosen rather than a position we advanced to."
            :reason (format nil "CRYPTO stream offset ~D + ~D past the ~D byte limit"
                            offset len *quic-max-crypto-stream-length*))))
 
+(defun quic-merge-crypto-ranges (ranges)
+  "RANGES sorted and coalesced: overlapping and adjacent entries become one.
+Keeps the received-range lists from growing a cons per retransmission."
+  (let ((merged '()))
+    (dolist (r (sort (copy-list ranges) #'< :key #'car))
+      (if (and merged (<= (car r) (cdr (first merged))))
+          (setf (cdr (first merged)) (max (cdr (first merged)) (cdr r)))
+          (push (cons (car r) (cdr r)) merged)))
+    (nreverse merged)))
+
 (defun quic-crypto-accumulate-frame (hs new-bytes offset chunk)
   "Place one CRYPTO chunk at its offset in the reassembly buffer, growing the
 buffer if the chunk extends past the end, and append it to NEW-BYTES so the
@@ -2204,9 +2657,27 @@ caller can see what became readable."
       (setf (fill-pointer new-bytes) (+ old-end (length chunk)))
       (replace new-bytes chunk :start1 old-end))))
 
+(defun quic-crypto-uncovered-subranges (ranges start end)
+  "Subranges of [START, END) not covered by RANGES, in ascending order."
+  (let ((pos start)
+        (result nil))
+    (dolist (r (quic-merge-crypto-ranges ranges))
+      (let ((rs (max (car r) start))
+            (re (min (cdr r) end)))
+        (when (< rs re)
+          (when (< pos rs)
+            (push (cons pos rs) result))
+          (setf pos (max pos re)))))
+    (when (< pos end)
+      (push (cons pos end) result))
+    (nreverse result)))
+
 (defun quic-accumulate-crypto (conn hs data &optional level)
   "Accumulate CRYPTO chunks from DATA into HS reassembly buffer (by offset).
-Skips ACK/PADDING/CLOSE frames. Returns bytes newly past the old end.
+Skips ACK/PADDING/CLOSE frames. Returns only bytes in chunks that were not
+already received at that LEVEL; a fully duplicated CRYPTO frame yields NIL
+so a retransmitted ServerHello is not re-processed (and its transcript
+re-appended) on the peer.
 LEVEL (:initial or :handshake) records the received ranges for the
 completeness gate; without it no ranges are tracked."
   (let ((pos 0)
@@ -2222,14 +2693,32 @@ completeness gate; without it no ranges are tracked."
                     (multiple-value-bind (len n2) (decode-varint data pos)
                       (incf pos n2)
                       (when (<= (+ pos len) (length data))
-                        (quic-crypto-accumulate-frame hs new-bytes offset
-                                                      (subseq data pos (+ pos len)))
-                        (when level
-                          (quic-note-crypto-range conn level offset len))
+                        (let* ((chunk (subseq data pos (+ pos len)))
+                               (pieces (if level
+                                           (quic-crypto-uncovered-subranges
+                                            (ecase level
+                                              (:initial
+                                               (quic-connection-initial-crypto-ranges conn))
+                                              (:handshake
+                                               (quic-connection-handshake-crypto-ranges conn)))
+                                            offset (+ offset len))
+                                           (if (plusp len)
+                                               (list (cons offset (+ offset len)))
+                                               nil))))
+                          (when pieces
+                            (dolist (piece pieces)
+                              (let* ((s (car piece))
+                                     (e (cdr piece)))
+                                (quic-crypto-accumulate-frame
+                                 hs new-bytes s
+                                 (subseq chunk (- s offset) (- e offset)))))
+                            (when level
+                              (quic-note-crypto-range conn level offset len))))
                         (incf pos len)))))
                  ((or (= frame-type #x02) (= frame-type #x03))
-                  ;; ACK: process for loss tracking, then continue.
-                  (setf pos (quic-process-ack-frame conn data pos)))
+                  ;; ACK: process for loss tracking in this encryption level's
+                  ;; packet-number space, then continue.
+                  (setf pos (quic-process-ack-frame conn data pos level)))
                  ((= frame-type #x00)
                   ;; PADDING: skip the zero run.
                   (loop while (and (< pos (length data))
@@ -2317,16 +2806,6 @@ authentic packet is never truncated."
                      (t (return-from quic-payload-ack-eliciting-p t)))))
     nil))
 
-(defun quic-merge-crypto-ranges (ranges)
-  "RANGES sorted and coalesced: overlapping and adjacent entries become one.
-Keeps the received-range lists from growing a cons per retransmission."
-  (let ((merged '()))
-    (dolist (r (sort (copy-list ranges) #'< :key #'car))
-      (if (and merged (<= (car r) (cdr (first merged))))
-          (setf (cdr (first merged)) (max (cdr (first merged)) (cdr r)))
-          (push (cons (car r) (cdr r)) merged)))
-    (nreverse merged)))
-
 (defun quic-note-crypto-range (conn level offset length)
   "Record that CRYPTO bytes OFFSET..OFFSET+LENGTH arrived at LEVEL (:initial
 or :handshake). Ranges, not the buffer length, are what say a message is
@@ -2343,6 +2822,15 @@ whole: the buffer zero-fills gaps, so its length alone vouches for nothing."
                  (setf (quic-connection-handshake-crypto-ranges conn)
                        (quic-merge-crypto-ranges
                         (quic-connection-handshake-crypto-ranges conn))))))))
+
+(defun quic-crypto-bytes-covered-p (conn level start end)
+  "True when every byte in [START, END) has arrived at CRYPTO LEVEL.
+The reassembly vector zero-fills holes, so its fill pointer alone cannot
+say a message header or body is present; the recorded ranges can."
+  (let ((ranges (ecase level
+                  (:initial (quic-connection-initial-crypto-ranges conn))
+                  (:handshake (quic-connection-handshake-crypto-ranges conn)))))
+    (null (quic-crypto-uncovered-subranges ranges start end))))
 
 (defun quic-contiguous-prefix (ranges)
   "Length of the contiguously-received prefix from offset 0 in RANGES, a list
@@ -2616,11 +3104,13 @@ against the congestion window; an ACK-only packet does not (RFC 9002 2)."
                                ack-eliciting)
       pn)))
 
-(defun %quic-send-1rtt-packet-unlocked (conn payload &optional frames dest-addr)
+(defun %quic-send-1rtt-packet-unlocked (conn payload &optional frames dest-addr
+                                                             force)
   "Core send without lock acquisition. Caller MUST hold send-lock.
 FRAMES is the list of raw frame vectors making up PAYLOAD, used for
 loss records; NIL records PAYLOAD as a single frame.
 DEST-ADDR overrides peer-addr (path validation on a new path).
+FORCE bypasses the congestion-window check for a PTO probe (RFC 9002 6.2.4).
 
 A packet that is not ack-eliciting does not count against the congestion
 window and is not refused when it is full (RFC 9002 section 7): ACK-only
@@ -2629,7 +3119,8 @@ window was spent, because no one ever acknowledges an ACK."
   (declare (optimize (safety 3)))
   (let* ((frame-list (or frames (list payload)))
          (ack-eliciting (quic-frames-ack-eliciting-p frame-list)))
-    (unless (or (not ack-eliciting)
+    (unless (or force
+                (not ack-eliciting)
                 (quic-may-send-packet conn (length payload)))
       (quic-log :debug "send-1rtt: congestion blocked, ~A bytes" (length payload))
       (return-from %quic-send-1rtt-packet-unlocked nil))
@@ -2883,6 +3374,26 @@ per tick."
   (let ((hook (quic-connection-blocked-send-resume-hook conn)))
     (when hook (funcall hook conn))))
 
+(defun quic-flush-pending-crypto-resends (conn)
+  "Send queued Initial/Handshake retransmissions once budget permits."
+  (let ((queue (quic-connection-pending-crypto-resends conn))
+        (sock (quic-connection-udp-socket conn))
+        (to (quic-connection-peer-addr conn))
+        (kept nil))
+    (setf (quic-connection-pending-crypto-resends conn) nil)
+    (when (and sock to queue)
+      (dolist (item queue)
+        (destructuring-bind (space pn pkt frames) item
+          (if (quic-may-send-amplification conn (length pkt))
+              (progn
+                (quic-send-packet sock pkt (quic-peer-sockaddr to))
+                (quic-note-amplification-sent conn (length pkt))
+                (quic-record-sent-packet conn pn (length pkt) frames t space))
+              (push item kept)))))
+    (when kept
+      (setf (quic-connection-pending-crypto-resends conn)
+            (nreverse kept)))))
+
 (defun quic-connection-maintenance (conn)
   "Run periodic maintenance: loss timer, keepalive, idle check. Returns NIL if connection is dead."
   (when (eq (quic-connection-state conn) :closing) (return-from quic-connection-maintenance nil))
@@ -2890,10 +3401,15 @@ per tick."
   (when (quic-idle-timeout-p conn)
     (setf (quic-connection-state conn) :closing)
     (return-from quic-connection-maintenance nil))
-  ;; Fire loss detection timer
-  (let ((loss-time (quic-connection-loss-detect-time conn)))
-    (when (and loss-time (>= (quic-current-time-us) loss-time))
-      (quic-on-loss-detection-timeout conn)))
+  ;; Fire loss detection / PTO timers for every packet-number space
+  (let ((now (quic-current-time-us)))
+    (dolist (space '(:1rtt :initial :handshake))
+      (let ((loss-time (quic-space-loss-detect-time conn space)))
+        (when (and loss-time (>= now loss-time))
+          (quic-on-loss-detection-timeout conn space)))))
+  ;; Server retransmissions waiting for anti-amplification budget
+  (when (quic-connection-pending-crypto-resends conn)
+    (quic-flush-pending-crypto-resends conn))
   ;; Path validation timeout: cancel pending migration after 10 seconds
   (let ((mt (quic-connection-migration-time conn)))
     (when (and mt (> (- (get-universal-time) mt) 10))
@@ -3058,9 +3574,11 @@ decrypted and is dropped, which is the point."
   (setf (quic-connection-hs-key conn) nil
         (quic-connection-hs-iv conn) nil
         (quic-connection-hs-hp conn) nil
+        (quic-connection-hs-send-secret conn) nil
         (quic-connection-recv-hs-key conn) nil
         (quic-connection-recv-hs-iv conn) nil
         (quic-connection-recv-hs-hp conn) nil)
+  (quic-clear-space-sent conn :handshake)
   nil)
 
 
@@ -3090,7 +3608,7 @@ which point the secrets change to it (RFC 9001 section 5.2) - so this slot
 tracks the Retry and HRR updates, not just the first packet."
   (or (quic-connection-initial-dcid conn) (quic-connection-dcid conn)))
 
-(defun quic-abort-handshake (conn role)
+(defun quic-abort-handshake (conn role &optional reason)
   "Abort a failing handshake: Initial-space CONNECTION_CLOSE (QUIC crypto
 error 0x133 = TLS decrypt_error) plus :closing state. ROLE selects CID
 orientation for the Initial. The close is re-sent a few times: a single
@@ -3121,7 +3639,9 @@ lost datagram would leave the peer waiting for confirmation forever."
         (unless (= i 2)
           (sleep 0.15))))
     (setf (quic-connection-state conn) :closing)
-    (quic-log :warn "Aborted ~A handshake (Finished mismatch)" role)
+    (quic-note-connection-error conn "QUIC ~A handshake aborted~@[: ~A~]"
+                                role reason)
+    (quic-log :warn "Aborted ~A handshake~@[: ~A~]" role reason)
     t))
 
 (defun quic-close-connection (conn &optional error-code)
@@ -3139,4 +3659,6 @@ the rest of the stack acts on."
     (error (c)
       (quic-log :debug "CONNECTION_CLOSE not sent (~A): ~A" (type-of c) c)))
   (setf (quic-connection-state conn) :closing)
+  (quic-note-connection-error conn "QUIC connection closed (error code ~A)"
+                              (or error-code 0))
   t)

@@ -219,6 +219,8 @@ cookie is not sent at all: the extension is illegal without a value, and the
 first ClientHello has nothing to echo."
   (quic-cat
                (quic-build-key-share-ext pub (or curve :x25519))
+               (cl-ssl.handshake::encode-supported-groups-extension
+                '(#x001d #x0017 #x0018))
                (quic-build-supported-versions-ext)
                (quic-build-sig-algs-ext)
                (cl-ssl.handshake::encode-alpn alpn-protocols)
@@ -556,6 +558,7 @@ host_name is the one to use."
         (quic-tp-bytes nil) (supported-versions '())
         (psk-bytes nil) (early-data-offered nil)
         (server-name nil)
+        (supported-groups nil)
         (pos ext-start))
     (loop while (< pos ext-end) do
       (when (> (+ pos 3) (length ch-bytes)) (return))
@@ -577,13 +580,30 @@ host_name is the one to use."
           ((= etype #x39) (setf quic-tp-bytes (subseq ch-bytes pos edata-end)))
           ((= etype #x29) (setf psk-bytes (subseq ch-bytes pos edata-end)))
           ((= etype #x2a) (setf early-data-offered t))
+          ((= etype #x0a)
+           (when (< edata-end (+ pos 2))
+             (error 'quic-frame-error :reason "supported_groups length is truncated"))
+           (let* ((list-len (+ (ash (aref ch-bytes pos) 8)
+                               (aref ch-bytes (1+ pos))))
+                  (q (+ pos 2))
+                  (list-end (+ q list-len)))
+             (when (or (/= list-len (* 2 (floor list-len 2)))
+                       (> list-end edata-end))
+               (error 'quic-frame-error
+                      :reason "supported_groups list runs past extension end"))
+             (loop while (< q list-end) do
+               (let ((end (require-bytes ch-bytes q 2 "supported group")))
+                 (push (+ (ash (aref ch-bytes q) 8) (aref ch-bytes (1+ q)))
+                       supported-groups)
+                 (setf q end)))
+             (setf supported-groups (nreverse supported-groups))))
           ((= etype #x00) (setf server-name
                                (quic-parse-ext-server-name ch-bytes pos edata-end))))
         (setf pos edata-end)))
     (list :key-shares key-shares :sig-algs sig-algs :alpn alpn
           :quic-tp-bytes quic-tp-bytes :supported-versions supported-versions
           :pre-shared-key psk-bytes :early-data-offered early-data-offered
-          :server-name server-name)))
+          :server-name server-name :supported-groups supported-groups)))
 
 (defun quic-ch-split (ch-bytes)
   "Split ClientHello into random, session-id, cipher and extension ranges.
@@ -626,6 +646,7 @@ past the buffer."
             :pre-shared-key (getf exts :pre-shared-key)
             :early-data-offered (getf exts :early-data-offered)
             :server-name (getf exts :server-name)
+            :supported-groups (getf exts :supported-groups)
             :supported-versions (getf exts :supported-versions)))))
 
 (defun quic-sh-has-psk (server-data ext-start ext-end)

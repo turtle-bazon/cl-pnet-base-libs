@@ -13,6 +13,7 @@
   (:export #:quic-connection #:make-quic-connection
             #:quic-connection-negotiated-alpn #:quic-connection-alpn-protocols
             #:quic-connection-state
+            #:quic-connection-error
             #:quic-connection-allow-untrusted #:quic-connection-trust-store
             #:quic-connection-application-state
            #:quic-connection-id #:make-quic-connection-id
@@ -44,6 +45,8 @@
            #:quic-stream-protocol-client-init
            #:quic-stream-protocol-server-init
            #:quic-stream-protocol-progress
+           #:quic-stream-protocol-connection-error
+           #:quic-stream-protocol-stream-reset
            #:quic-server-sweep-completed-streams
            #:*quic-server-connection-open-callback*
            #:quic-client-connect #:quic-client-send-data #:quic-client-close
@@ -54,6 +57,7 @@
            #:quic-may-send-packet #:quic-on-congestion-event
            ;; Flow control
            #:quic-can-send-data #:quic-check-flow-control
+           #:quic-consume-stream-data #:quic-discard-stream-data
            #:quic-send-max-data #:quic-send-max-stream-data #:quic-send-max-streams
            ;; RESET_STREAM / STOP_SENDING / path / connection ID
            #:quic-send-reset-stream #:quic-send-path-response

@@ -7,10 +7,9 @@
 
 (defvar *quic-client-trust-store* nil
   "PEM files, or directories of them, holding the certificates we trust as
-issuers. NIL means no anchor is configured, and a peer certificate that no
-anchor vouches for is then refused: without an anchor there is nothing to
-verify a chain against, and accepting anyway is how a client ends up trusting
-whoever answers.")
+issuers. NIL selects the system trust store (honouring SSL_CERT_FILE and
+SSL_CERT_DIR), the same anchors an ordinary TLS client uses; a non-NIL value
+replaces them with exactly the entries given.")
 
 (defvar *quic-client-allow-untrusted* nil
   "Skip every certificate check. Meant for a test harness talking to a
@@ -27,22 +26,31 @@ TLS provides, so a peer can be impersonated with a certificate it made up.")
     (error () nil)))
 
 (defun quic-trust-store-paths (trust-store)
-  "Every file in the trust store: each entry, or all PEMs below it when the
-entry names a directory."
-  (let ((paths '()))
-    (dolist (entry trust-store)
-      (let ((path (etypecase entry
-                    (pathname entry)
-                    (string (pathname entry)))))
-        (cond ((probe-file path)
-               (push path paths))
-              ((not (null (directory path)))   ; a directory of anchors
-               (dolist (p (directory (merge-pathnames "#.*" path)))
-                 (let ((name (or (pathname-name p) "")))
-                   (when (and (plusp (length name))
-                              (or (search ".pem" name) (search ".crt" name)
-                                  (search ".cer" name)))
-                     (push p paths))))))))
+  "Every PEM file in TRUST-STORE: each entry, or all files below a directory.
+Directories hold hashed anchor names as well as *.pem/*.crt/*.cer, so every
+regular file is offered to the parser rather than filtering on its name."
+  (let ((paths '())
+        (seen (make-hash-table :test 'equal)))
+    (flet ((add (path)
+             (let ((key (namestring path)))
+               (unless (gethash key seen)
+                 (setf (gethash key seen) t)
+                 (push path paths)))))
+      (dolist (entry trust-store)
+        (let ((path (etypecase entry
+                      (pathname entry)
+                      (string (pathname entry)))))
+          (cond ((ignore-errors (and (probe-file path)
+                                     (not (uiop:directory-pathname-p path))
+                                     (pathname-name path)))
+                 (add path))
+                ((ignore-errors (uiop:directory-exists-p path))
+                 (dolist (p (ignore-errors
+                              (uiop:directory-files
+                               (uiop:ensure-directory-pathname path))))
+                   (when (and (pathname-name p)
+                              (not (uiop:directory-pathname-p p)))
+                     (add p))))))))
     (nreverse paths)))
 
 (defvar *quic-trust-store-cache* nil
@@ -50,26 +58,37 @@ entry names a directory."
 Keying on the source means a caller that points the store somewhere else
 gets a store that matches, with no cache to invalidate by hand.")
 
+(defun quic-load-ca-file (store path)
+  "Add every certificate in the PEM bundle (or bare DER) at PATH to STORE.
+One unparsable block is skipped rather than locking us out of the rest."
+  (let ((bytes (quic-read-file-octets path)))
+    (when bytes
+      (handler-case
+          (dolist (der (cl-ssl.x509:pem-decode-all bytes))
+            (handler-case
+                (cl-ssl.x509:ca-store-add-cert
+                 store (cl-ssl.x509:parse-certificate der))
+              (error (c)
+                (quic-log :warn "Trust store entry ~A is unusable: ~A" path c))))
+        (error (c)
+          (quic-log :warn "Trust store entry ~A could not be decoded: ~A"
+                    path c)))))
+  store)
+
 (defun quic-ca-store-for (trust-store)
   "TRUST-STORE, a list of PEM files or directories of them, as a CA store.
-A file that will not parse is skipped rather than fatal: one broken anchor
-should not lock us out of the rest."
-  (let ((hit (assoc trust-store *quic-trust-store-cache* :test #'equalp)))
-    (if hit
-        (cdr hit)
-        (let ((store (cl-ssl.x509:make-ca-store)))
-          (dolist (path (quic-trust-store-paths trust-store))
-            (let ((bytes (quic-read-file-octets path)))
-              (when bytes
-                (handler-case
-                    (cl-ssl.x509:ca-store-add-cert
-                     store (cl-ssl.x509:parse-certificate
-                            (cl-ssl.x509:pem-decode bytes)))
-                  (error (c)
-                    (quic-log :warn "Trust store entry ~A is unusable: ~A"
-                              path c))))))
-          (push (cons trust-store store) *quic-trust-store-cache*)
-          store))))
+NIL selects the system default store. A file that will not parse is skipped
+rather than fatal: one broken anchor should not lock us out of the rest."
+  (if (null trust-store)
+      (cl-ssl.x509:make-default-ca-store)
+      (let ((hit (assoc trust-store *quic-trust-store-cache* :test #'equalp)))
+        (if hit
+            (cdr hit)
+            (let ((store (cl-ssl.x509:make-ca-store)))
+              (dolist (path (quic-trust-store-paths trust-store))
+                (quic-load-ca-file store path))
+              (push (cons trust-store store) *quic-trust-store-cache*)
+              store)))))
 
 (defun quic-client-ca-store ()
   "The trust store as a CA store: the issuers we accept server certificates

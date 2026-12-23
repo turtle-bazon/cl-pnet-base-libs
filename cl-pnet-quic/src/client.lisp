@@ -200,20 +200,94 @@ send keys from the final ClientHello, stash offer state for accept/reject."
 
 (defun quic-client-send-initial (conn sock dcid-bytes scid-bytes ch-bytes address port)
   "Encrypt and send a QUIC Initial packet containing CRYPTO data.
-Padded with PADDING frames to 1200 bytes (RFC 9000 section 14.1)."
+Padded with PADDING frames to 1200 bytes (RFC 9000 section 14.1).
+The Initial flight is tracked in the Initial packet-number space so a lost
+ClientHello is retransmitted instead of stalling the handshake."
   ;; The connection's VERSION is deliberately not read: the Initial header
   ;; QUIC-BUILD-INITIAL-HEADER writes is fixed at version 1, which is what
   ;; DERIVE-INITIAL-KEYS' salt corresponds to - speaking a negotiated
   ;; version would need that version's own salt (RFC 9369 for v2), so
   ;; version negotiation can only ever confirm v1 for this stack.
+  (quic-clear-space-sent conn :initial)
   (let* ((token (or (quic-connection-retry-token conn) #()))
+         (pn (quic-next-initial-pn conn))
+         (frame (quic-crypto-frame 0 ch-bytes))
          (pkt (quic-build-initial-crypto-bytes dcid-bytes scid-bytes ch-bytes
                                                 :use-server-keys nil :token token
                                                 :key-dcid (quic-cid->bytes
                                                            (quic-initial-key-dcid conn))
-                                                :pn (quic-next-initial-pn conn)
+                                                :pn pn
                                                 :min-len 1200)))
-    (cl-pnet:send-to sock pkt (list :address address :port port))))
+    (cl-pnet:send-to sock pkt (list :address address :port port))
+    (quic-record-sent-packet conn pn (length pkt) (list frame) t :initial)
+    pkt))
+
+(defun quic-client-build-initial-ack-bytes (conn ack-frame)
+  "Build an ACK-only Initial packet from the client to the server."
+  (let* ((dcid (quic-cid->bytes (quic-connection-dcid conn)))
+         (scid (quic-cid->bytes (quic-connection-scid conn)))
+         (key-dcid (quic-cid->bytes (quic-initial-key-dcid conn)))
+         (pn (quic-next-initial-pn conn)))
+    (multiple-value-bind (header header-len key iv hp)
+        (quic-build-initial-header dcid scid (length ack-frame)
+                                   :use-server-keys nil :key-dcid key-dcid :pn pn)
+      (quic-protect-initial-packet header header-len ack-frame pn key iv hp))))
+
+(defun quic-client-maybe-send-initial-ack (conn addr)
+  "ACK the server's Initial packets when any arrived since the last ACK.
+The server keeps its Initial crypto packet outstanding until the client
+acknowledges it; without this it retransmits its flight forever."
+  (when (and *quic-send-initial-acks*
+             (quic-connection-initial-ack-pending conn)
+             (not (member (quic-connection-state conn) '(:1rtt :confirmed)))
+             (quic-connection-udp-socket conn))
+    (let ((frame (quic-build-ack-frame
+                  conn
+                  (quic-connection-initial-ack-range conn)
+                  (quic-connection-initial-largest-recv-pn conn))))
+      (when frame
+        (let ((pkt (quic-client-build-initial-ack-bytes conn frame))
+              (sock (quic-connection-udp-socket conn)))
+          (when (and pkt sock)
+            (setf (quic-connection-initial-ack-pending conn) nil)
+            (quic-send-packet sock pkt (quic-peer-sockaddr addr))
+            (quic-log :info "Client: sent Initial ACK for PNs ~A"
+                      (quic-connection-initial-ack-range conn))))))))
+
+(defun quic-client-send-space-frames (conn space frames)
+  "Send FRAMES in packet-number SPACE as a new packet with the next PN.
+Used by loss recovery and PTO for Initial and Handshake CRYPTO data."
+  (let* ((frames (quic-normalized-frames frames))
+         (payload (quic-concat-frames frames))
+         (sock (quic-connection-udp-socket conn))
+         (peer (quic-connection-peer-addr conn)))
+    (when (and sock peer frames)
+      (case space
+        (:initial
+         (let* ((dcid (quic-cid->bytes (quic-connection-dcid conn)))
+                (scid (quic-cid->bytes (quic-connection-scid conn)))
+                (key-dcid (quic-cid->bytes (quic-initial-key-dcid conn)))
+                (token (or (quic-connection-retry-token conn) #()))
+                (pn (quic-next-initial-pn conn))
+                (pkt (quic-build-initial-padded
+                      dcid scid payload :use-server-keys nil :token token
+                      :key-dcid key-dcid :pn pn :min-len 1200)))
+           (quic-send-packet sock pkt (quic-peer-sockaddr peer))
+           (quic-record-sent-packet conn pn (length pkt) frames t :initial)
+           pkt))
+        (:handshake
+         (let ((secret (quic-connection-hs-key conn)))
+           (when secret
+             (let* ((dcid (quic-cid->bytes (quic-connection-dcid conn)))
+                    (scid (quic-cid->bytes (quic-connection-scid conn)))
+                    (pn (quic-next-handshake-pn conn))
+                    (pkt (quic-build-hs-packet secret dcid scid payload pn)))
+               (quic-send-packet sock pkt (quic-peer-sockaddr peer))
+               (quic-record-sent-packet conn pn (length pkt) frames t :handshake)
+               pkt))))
+        (:1rtt
+         (quic-retransmit-frames conn frames)
+         t)))))
 
 (defun quic-hrr-curve (group)
   "Curve for TLS NamedGroup GROUP, or NIL when we cannot do it."
@@ -263,7 +337,8 @@ SCID so the second flight's Initial keys come from it."
   (declare (optimize (safety 3)))
   (when (quic-connection-hello-retry-count conn)
     (quic-log :error "Second HelloRetryRequest; giving up")
-    (quic-abort-handshake conn :client))
+    (quic-abort-handshake conn :client "second HelloRetryRequest")
+    (return-from quic-client-handle-hrr nil))
   (let* ((group (quic-hrr-key-share-group hrr))
          (curve (and group (quic-hrr-curve group)))
          (cookie (nth-value 0 (quic-client-find-server-hello-ext hrr #x2c)))
@@ -273,7 +348,8 @@ SCID so the second flight's Initial keys come from it."
          (tp-bytes (nth-value 0 (quic-client-find-server-hello-ext hrr #x39))))
     (unless (and group curve)
       (quic-log :error "HelloRetryRequest asks for unsupported group ~A" group)
-      (quic-abort-handshake conn :client))
+      (quic-abort-handshake conn :client "unsupported HelloRetryRequest group")
+      (return-from quic-client-handle-hrr nil))
     (when tp-bytes
       (setf (quic-connection-hrr-transport-params conn) (quic-decode-transport-params tp-bytes)))
     (setf (quic-connection-hello-retry-count conn) 1)
@@ -325,14 +401,16 @@ Rate-limited to 1s; cleared on confirm. Returns T on resend."
                             (encode-varint 0)
                             (encode-varint (length msg))
                             msg))
+           (pn (quic-next-handshake-pn conn))
            (pkt (quic-build-hs-packet
                  (quic-connection-hs-key conn)
                  (quic-cid->bytes (quic-connection-dcid conn))
                  (quic-cid->bytes (quic-connection-scid conn))
-                 frame (quic-next-handshake-pn conn))))
+                 frame pn)))
       (when (and sock peer)
         (setf (quic-connection-unconfirmed-cf-sent-at conn) (quic-current-time-us))
         (cl-pnet:send-to sock pkt (quic-peer-sockaddr peer))
+        (quic-record-sent-packet conn pn (length pkt) (list frame) t :handshake)
         (quic-log :info "Re-sent client Finished (unconfirmed)")
         t))))
 
@@ -347,11 +425,11 @@ they live on it and go nowhere else."
       (let ((parsed (quic-parse-preferred-address raw)))
         (cond ((null parsed)
                (quic-log :warn "preferred_address malformed; aborting handshake")
-               (quic-abort-handshake conn :client)
+               (quic-abort-handshake conn :client "malformed preferred_address")
                nil)
               ((eq parsed :zero-cid)
                (quic-log :warn "preferred_address with zero-length CID; aborting")
-               (quic-abort-handshake conn :client)
+               (quic-abort-handshake conn :client "zero-length preferred_address CID")
                nil)
               (t (setf (quic-connection-preferred-address conn) parsed)
                  t))))))
@@ -593,28 +671,33 @@ DCID, store token, resend Initial (RFC 9000 section 7.2)."
                    a)))
       (multiple-value-bind (ck civ chp sk siv shp2) (derive-initial-keys dcid-bytes)
         (declare (ignore ck civ chp shp2))
-        (quic-aead-decrypt sk siv real-pn payload aad)))))
+        (values (quic-aead-decrypt sk siv real-pn payload aad) real-pn)))))
 
-(defun quic-client-initial-handled (conn plain pkt addr)
+(defun quic-client-initial-handled (conn plain pkt addr real-pn)
   "Act on a decrypted server Initial: adopt the server's SCID as our DCID and
 hand the CRYPTO data on. Returns T when the packet was one we acted on, and
-NIL when it was an abort or a duplicate after completion."
+NIL when it was an abort or a duplicate after completion.
+REAL-PN is the server Initial packet number, acknowledged in the Initial
+space even for late duplicates whose ACK was lost."
   ;; Abort first: an Initial CONNECTION_CLOSE carries no CRYPTO frame,
   ;; so quic-recv-crypto-data would be NIL for it.
   (when (quic-note-close-in-payload conn plain "client")
     (return-from quic-client-initial-handled nil))
-  (when (member (quic-connection-state conn) '(:1rtt :confirmed))
-    (return-from quic-client-initial-handled nil))
-  ;; The server Initial is AEAD-authenticated, so we adopt its SCID as our
-  ;; DCID for subsequent sends (RFC 9000 7.2). Initial decryption keys still
-  ;; come from the ORIGINAL DCID, which the caller has captured.
-  (let ((server-scid-bytes (quic-cid->bytes (quic-packet-scid pkt))))
-    (when (> (length server-scid-bytes) 0)
-      (setf (quic-connection-dcid conn) (bytes->quic-cid server-scid-bytes))))
-  (let ((crypto-data (quic-recv-crypto-data conn plain)))
-    (when crypto-data
-      (quic-client-process-server-data conn crypto-data addr
-                                       (quic-cid->bytes (quic-packet-scid pkt)))))
+  (when (and (quic-payload-ack-eliciting-p plain)
+             (>= real-pn 0))
+    (quic-record-initial-pn conn real-pn))
+  (unless (member (quic-connection-state conn) '(:1rtt :confirmed))
+    ;; The server Initial is AEAD-authenticated, so we adopt its SCID as our
+    ;; DCID for subsequent sends (RFC 9000 7.2). Initial decryption keys still
+    ;; come from the ORIGINAL DCID, which the caller has captured.
+    (let ((server-scid-bytes (quic-cid->bytes (quic-packet-scid pkt))))
+      (when (> (length server-scid-bytes) 0)
+        (setf (quic-connection-dcid conn) (bytes->quic-cid server-scid-bytes))))
+    (let ((crypto-data (quic-recv-crypto-data conn plain)))
+      (when crypto-data
+        (quic-client-process-server-data conn crypto-data addr
+                                         (quic-cid->bytes (quic-packet-scid pkt))))))
+  (quic-client-maybe-send-initial-ack conn addr)
   t)
 
 (defun quic-client-handle-initial (conn bytes pkt addr)
@@ -638,10 +721,12 @@ double-appends."
           for trial = (copy-seq bytes)
           for trial-pn = (quic-unmask-header trial hp-key header-len try-pn-len)
           do (when (= (logand (aref trial 0) 3) (1- try-pn-len))
-               (let ((plain (quic-client-try-decrypt-initial
-                             conn trial hp-key header-len try-pn-len)))
+               (multiple-value-bind (plain real-pn)
+                   (quic-client-try-decrypt-initial
+                    conn trial hp-key header-len try-pn-len)
                  (when (and plain
-                            (quic-client-initial-handled conn plain pkt addr))
+                            (quic-client-initial-handled
+                             conn plain pkt addr real-pn))
                    (return)))))))
 
 (defun quic-client-decrypt-handshake (conn bytes)
@@ -694,8 +779,6 @@ Finished, which must not resurrect the connection."
     (declare (ignore real-pn))
     (when (and plain (quic-note-close-in-payload conn plain "client"))
       (return-from quic-client-handshake-payload nil)))
-  (when (member (quic-connection-state conn) '(:1rtt :confirmed))
-    (return-from quic-client-handshake-payload nil))
   ;; Slice to the packet boundary (datagram padding / coalescing).
   (multiple-value-bind (pn-offset plen) (quic-long-header-bounds bytes)
     (when (and pn-offset plen (<= (+ pn-offset plen) (length bytes)))
@@ -733,8 +816,13 @@ message."
                       (quic-connection-handshake-ack-range conn))))))))
 
 (defun quic-client-handle-handshake (conn bytes pkt addr)
-  "Handle server's Handshake packet: decrypt with handshake keys."
+  "Handle server's Handshake packet: decrypt with handshake keys.
+In :1rtt (before confirmation) packets are still accepted for ACK and loss
+recovery so the server's flight can be acknowledged; after confirmation the
+keys are gone and nothing is processed."
   (declare (optimize (safety 3)))
+  (when (member (quic-connection-state conn) '(:closing :confirmed))
+    (return-from quic-client-handle-handshake nil))
   (let ((hs-state (quic-connection-tls13-state conn))
         (bytes (quic-client-handshake-payload conn bytes pkt)))
     (unless (and hs-state bytes
@@ -759,12 +847,15 @@ message."
                    (when (quic-payload-ack-eliciting-p plain)
                      (quic-record-handshake-pn conn real-pn))
                    (let ((crypto-data (quic-recv-handshake-crypto conn plain)))
-                     (when crypto-data
+                     (when (and crypto-data
+                                (not (member (quic-connection-state conn)
+                                             '(:1rtt :confirmed))))
                        (quic-client-process-handshake-data conn crypto-data addr)))
                    ;; The ACK goes out after the CRYPTO is processed: the
                    ;; server may be holding the rest of its flight for the
                    ;; anti-amplification budget, and this packet is what
-                   ;; releases it.
+                   ;; releases it.  In :1rtt this still acknowledges a
+                   ;; retransmitted server flight whose ACK was lost.
                    (quic-client-maybe-send-handshake-ack conn addr)
                    (return)))))))
 
@@ -923,7 +1014,7 @@ and the 2-byte extensions length."
                     (not (equalp (bytes->quic-cid odcid)
                                  (quic-connection-original-dcid conn))))
             (quic-log :warn "EE original_destination_connection_id mismatch")
-            (quic-abort-handshake conn :client)
+            (quic-abort-handshake conn :client "original_destination_connection_id mismatch")
             (return-from quic-client-process-encrypted-extensions nil))
           ;; retry_source_connection_id must be present exactly when we
           ;; answered a Retry, and then equal that Retry's SCID.
@@ -933,13 +1024,13 @@ and the 2-byte extensions length."
                           (not (equalp (bytes->quic-cid rscid) retry)))
                       (not (null rscid)))
               (quic-log :warn "EE retry_source_connection_id mismatch")
-              (quic-abort-handshake conn :client)
+              (quic-abort-handshake conn :client "retry_source_connection_id mismatch")
               (return-from quic-client-process-encrypted-extensions nil)))
           (when (or (null iscid)
                     (not (equalp (bytes->quic-cid iscid)
                                  (quic-connection-dcid conn))))
             (quic-log :warn "EE initial_source_connection_id mismatch")
-            (quic-abort-handshake conn :client)
+            (quic-abort-handshake conn :client "initial_source_connection_id mismatch")
             (return-from quic-client-process-encrypted-extensions nil))
           ;; RFC 9000 7.3.1: after a HelloRetryRequest the server must
           ;; send the same transport parameters in both messages.
@@ -947,7 +1038,7 @@ and the 2-byte extensions length."
             (when (and hrr-tp (not (equalp (getf hrr-tp :max-data)
                                              (getf tp :max-data))))
               (quic-log :warn "EE transport parameters changed since HRR")
-              (quic-abort-handshake conn :client)
+              (quic-abort-handshake conn :client "transport parameters changed since HRR")
               (return-from quic-client-process-encrypted-extensions nil))))
         (quic-apply-peer-transport-params conn tp :client)
         (quic-note-preferred-address conn tp)
@@ -979,10 +1070,14 @@ T when the chain is acceptable, NIL to abort the handshake."
                         (quic-connection-trust-store-for conn))))
         (if (null ders)
             (progn (quic-log :warn "Client: the server sent no certificate")
+                   (quic-note-connection-error
+                    conn "QUIC server sent no certificate")
                    nil)
             (let ((cert (quic-verify-peer-certificate-chain ders host ca-store)))
               (unless cert
                 (quic-log :error "Client: refusing the server certificate")
+                (quic-note-connection-error
+                 conn "QUIC server certificate rejected for ~A" (or host "*"))
                 (return-from quic-client-process-certificate nil))
               (setf (quic-connection-peer-certificate conn) cert)
               (quic-log :info "Client: server certificate accepted for ~A"
@@ -1012,6 +1107,8 @@ covers everything before it (RFC 8446 section 4.4.3)."
               t))
       ((null cert)
        (progn (quic-log :error "Client: CertificateVerify arrived before any certificate")
+              (quic-note-connection-error
+               conn "QUIC CertificateVerify arrived before any certificate")
               nil))
       (t
        ;; The parse yields the algorithm AND the signature, so it has to be
@@ -1022,6 +1119,8 @@ covers everything before it (RFC 8446 section 4.4.3)."
          (cond
            ((null signature)
             (progn (quic-log :error "Client: CertificateVerify is malformed")
+                   (quic-note-connection-error
+                    conn "QUIC server CertificateVerify is malformed")
                    nil))
            ((quic-verify-peer-certificate-verify
              cert algorithm signature
@@ -1036,6 +1135,8 @@ covers everything before it (RFC 8446 section 4.4.3)."
            (t
             (quic-log :error "Client: CertificateVerify signature is wrong (algorithm ~A)"
                       algorithm)
+            (quic-note-connection-error
+             conn "QUIC server CertificateVerify signature is invalid")
             nil)))))))
 
 (defun quic-client-verify-over-transcript-p (conn msg-type msg-bytes hs-state)
@@ -1044,9 +1145,15 @@ them. They have to be checked BEFORE they join the transcript, so a mismatch
 aborts without leaving the bad message in the hash chain."
   (case msg-type
     (20 (or (quic-verify-server-finished hs-state msg-bytes)
-            (progn (quic-abort-handshake conn :client) nil)))
+            (progn
+              (quic-note-connection-error
+               conn "QUIC server Finished verification failed")
+              (quic-abort-handshake conn :client "server Finished verification failed")
+              nil)))
     (15 (or (quic-client-process-certificate-verify conn msg-bytes hs-state)
-            (progn (quic-abort-handshake conn :client) nil)))
+            (progn
+              (quic-abort-handshake conn :client "server CertificateVerify failed")
+              nil)))
     (t t)))   ; the rest carry no signature over the transcript
 
 (defun quic-client-note-certificate-request (conn msg)
@@ -1074,7 +1181,9 @@ which is what an abort, a Finished, or a type we do not expect does."
     (8  (quic-client-process-encrypted-extensions conn msg-bytes)
         t)
     (11 (or (quic-client-process-certificate conn msg-bytes hs-state)
-            (progn (quic-abort-handshake conn :client) nil)))
+            (progn
+              (quic-abort-handshake conn :client "server certificate refused")
+              nil)))
     (13 (quic-client-note-certificate-request conn msg-bytes) t)
     (15 t)   ; verified above, before it joined the transcript
     (20 (quic-client-finish-handshake conn addr) nil)
@@ -1090,13 +1199,19 @@ never reprocessed. SERVER-DATA is ignored (buffer is authoritative)."
         (pos (quic-connection-hs-consumed conn)))
     (when (null hs)
       (return-from quic-client-process-handshake-data nil))
-    (loop while (< (+ pos 4) (fill-pointer hs)) do
+    (loop while (<= (+ pos 4) (fill-pointer hs)) do
+      ;; The buffer zero-fills holes, so a suffix can arrive first and leave
+      ;; bytes 1-3 looking like a tiny length. Only parse a header and body
+      ;; the CRYPTO ranges say actually arrived.
+      (unless (quic-crypto-bytes-covered-p conn :handshake pos (+ pos 4))
+        (return))
       (let* ((start pos)
              (msg-type (aref hs start))
              (msg-end (+ start 4 (logior (ash (aref hs (+ start 1)) 16)
                                          (ash (aref hs (+ start 2)) 8)
                                          (aref hs (+ start 3))))))
-        (when (> msg-end (fill-pointer hs))
+        (when (or (> msg-end (fill-pointer hs))
+                  (not (quic-crypto-bytes-covered-p conn :handshake start msg-end)))
           (return))
         ;; The message is ours either way: mark it consumed before acting, so
         ;; no path can hand the same bytes to the transcript twice.
@@ -1132,10 +1247,12 @@ never reprocessed. SERVER-DATA is ignored (buffer is authoritative)."
 (defun quic-client-send-handshake-flight (conn sock dcid-bytes scid-bytes addr payload)
   "Send one Handshake-level flight, tagged with the next handshake packet
 number, and return the packet."
-  (let ((pkt (quic-build-hs-packet (quic-connection-hs-key conn)
-                                   dcid-bytes scid-bytes payload
-                                   (quic-next-handshake-pn conn))))
+  (let* ((pn (quic-next-handshake-pn conn))
+         (pkt (quic-build-hs-packet (quic-connection-hs-key conn)
+                                    dcid-bytes scid-bytes payload pn)))
     (cl-pnet:send-to sock pkt (quic-peer-sockaddr addr))
+    (when payload
+      (quic-record-sent-packet conn pn (length pkt) (list payload) t :handshake))
     pkt))
 
 (defun quic-client-flush-early-data (conn)
@@ -1218,6 +1335,7 @@ An aborted (closing) connection does not finish: the abort is terminal."
       ;; completes: the server proved it could receive our Finished, and the
       ;; anti-amplification limit lifts with that (RFC 9000 section 8.1).
       (quic-mark-address-validated conn "handshake complete")
+      (quic-clear-space-sent conn :initial)
       (setf (quic-connection-state conn) :1rtt))
     ;; Flush any early data buffered during handshake
     (quic-client-flush-early-data conn)))

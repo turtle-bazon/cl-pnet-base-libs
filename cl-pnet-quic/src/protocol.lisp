@@ -21,7 +21,11 @@ The entry may contain:
   :SERVER-INIT     called with a server connection once 1-RTT keys exist,
                    before the handshake completes (optional early state).
   :CLIENT-INIT     called with a client connection once ALPN is negotiated.
-  :STREAM-PROGRESS called as (CONN STREAM STREAM-ID) on new stream bytes.")
+  :STREAM-PROGRESS called as (CONN STREAM STREAM-ID) on new stream bytes.
+  :CONNECTION-ERROR called as (CONN CONDITION) when the transport records a
+                   fatal handshake/connection error on CONN.
+  :STREAM-RESET    called as (CONN STREAM-ID ERROR-CODE CONDITION) when the
+                   peer sends RESET_STREAM for STREAM-ID.")
 
 (defun quic-stream-protocol-entry (alpn)
   "The protocol entry for ALPN, or NIL when none is registered."
@@ -29,7 +33,8 @@ The entry may contain:
     (gethash alpn *quic-stream-protocols*)))
 
 (defun quic-register-stream-protocol (alpn engine &optional stop
-                                      &key server-init client-init stream-progress)
+                                      &key server-init client-init stream-progress
+                                        connection-error stream-reset)
   "Register ENGINE as the stream protocol for ALPN.
 
 ENGINE is a function of one QUIC connection. STOP, when given, is a function
@@ -38,13 +43,19 @@ optional function of a server connection called when 1-RTT keys become usable
 but before the handshake finishes. CLIENT-INIT is an optional function of a
 client connection called when ALPN has been negotiated. STREAM-PROGRESS is an
 optional function called as (CONN STREAM STREAM-ID) when stream bytes arrive.
-Registering the same ALPN again replaces the previous entry."
+CONNECTION-ERROR is an optional function called as (CONN CONDITION) when the
+transport records a fatal connection or handshake error. STREAM-RESET is an
+optional function called as (CONN STREAM-ID ERROR-CODE CONDITION) when the
+peer resets a stream. Registering the same ALPN again replaces the previous
+entry."
   (setf (gethash alpn *quic-stream-protocols*)
         (list :engine engine
               :stop stop
               :server-init server-init
               :client-init client-init
-              :stream-progress stream-progress))
+              :stream-progress stream-progress
+              :connection-error connection-error
+              :stream-reset stream-reset))
   (values alpn engine stop))
 
 (defun quic-stream-protocol-engine (alpn)
@@ -62,6 +73,14 @@ Registering the same ALPN again replaces the previous entry."
 (defun quic-stream-protocol-progress (alpn)
   "The registered stream-progress hook for ALPN, or NIL."
   (getf (quic-stream-protocol-entry alpn) :stream-progress))
+
+(defun quic-stream-protocol-connection-error (alpn)
+  "The registered connection-error hook for ALPN, or NIL."
+  (getf (quic-stream-protocol-entry alpn) :connection-error))
+
+(defun quic-stream-protocol-stream-reset (alpn)
+  "The registered stream-reset hook for ALPN, or NIL."
+  (getf (quic-stream-protocol-entry alpn) :stream-reset))
 
 (defun quic-stream-protocol-stop (sock)
   "Drop every registered protocol's per-socket state for stopped SOCK."
