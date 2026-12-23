@@ -3,7 +3,10 @@
   :version "0.0.1.5"
   :author "turtle"
   :license "GPL-3.0-or-later"
-  :depends-on ("cl-pnet" "cl-ssl" "cl-cht" "ironclad-unsafe" "bordeaux-threads" "flexi-streams")
+  :depends-on ("cl-pnet" "cl-ssl" "cl-cht"
+               "ironclad-unsafe/digest/sha256"
+               "ironclad-unsafe/cipher/aes"
+               "bordeaux-threads" "flexi-streams")
   :serial t
   :components ((:module "src"
                 :serial t
