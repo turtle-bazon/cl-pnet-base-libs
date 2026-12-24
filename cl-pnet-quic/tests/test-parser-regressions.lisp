@@ -199,68 +199,64 @@ silent until the file fails to load."
   ;; to be two unsynchronised operations, so two loops could both miss and both
   ;; create, splitting one handshake's packets between two objects. The add
   ;; helper must be the single decision.
-  (let ((saved cl-pnet-quic::*quic-connections*)
-        (table (make-hash-table :test 'equal))
-        (maker-calls 0)
-        (maker-lock (bordeaux-threads:make-lock))
-        (start (bordeaux-threads:make-semaphore :count 0))
-        (results nil)
-        (results-lock (bordeaux-threads:make-lock)))
-    (unwind-protect
-         (progn
-           (setf cl-pnet-quic::*quic-connections* table)
-           (flet ((maker ()
-                    (bordeaux-threads:with-lock-held (maker-lock)
-                      (incf maker-calls))
-                    (make-quic-connection
-                     :role :server
-                     :dcid (cl-pnet-quic::make-quic-cid :bytes (u8 '(1 2 3 4)))
-                     :scid (cl-pnet-quic::make-quic-cid :bytes (u8 '(9 9 9 9))))))
-             (let ((threads
-                     (loop repeat 2
-                           collect (bordeaux-threads:make-thread
-                                    (lambda ()
-                                      (bordeaux-threads:wait-on-semaphore start)
-                                      (multiple-value-bind (conn created)
-                                          (cl-pnet-quic::quic-connection-table-add
-                                           "dcid" "scid" #'maker)
-                                        (bordeaux-threads:with-lock-held (results-lock)
-                                          (push (cons conn created) results))))))))
-               (dotimes (i 2) (bordeaux-threads:signal-semaphore start))
-               (dolist (thread threads)
-                 (bordeaux-threads:join-thread thread))
-               (let ((conns (mapcar #'car results)))
-                 (and (= 1 maker-calls)
-                      (= 2 (hash-table-count table))
-                      (= 1 (count t results :key #'cdr))
-                      (eq (first conns) (second conns))
-                      (cl-pnet-quic::quic-connection-p (first conns)))))))
-      (setf cl-pnet-quic::*quic-connections* saved))))
+  (let* ((table (make-hash-table :test 'equal))
+         (cl-pnet-quic::*quic-connections* table)
+         (maker-calls 0)
+         (maker-lock (bordeaux-threads:make-lock))
+         (start (bordeaux-threads:make-semaphore :count 0))
+         (results nil)
+         (results-lock (bordeaux-threads:make-lock)))
+    (flet ((maker ()
+             (bordeaux-threads:with-lock-held (maker-lock)
+               (incf maker-calls))
+             (make-quic-connection
+              :role :server
+              :dcid (cl-pnet-quic::make-quic-cid :bytes (u8 '(1 2 3 4)))
+              :scid (cl-pnet-quic::make-quic-cid :bytes (u8 '(9 9 9 9))))))
+      (let ((threads
+              ;; Bind the test table in each worker too: MAKE-THREAD starts
+              ;; with the global binding, and a maintenance tick on another
+              ;; loop must not see this private table.
+              (loop repeat 2
+                    collect (bordeaux-threads:make-thread
+                             (lambda ()
+                               (let ((cl-pnet-quic::*quic-connections* table))
+                                 (bordeaux-threads:wait-on-semaphore start)
+                                 (multiple-value-bind (conn created)
+                                     (cl-pnet-quic::quic-connection-table-add
+                                      "dcid" "scid" #'maker)
+                                   (bordeaux-threads:with-lock-held (results-lock)
+                                     (push (cons conn created) results)))))))))
+        (dotimes (i 2) (bordeaux-threads:signal-semaphore start))
+        (dolist (thread threads)
+          (bordeaux-threads:join-thread thread))
+        (let ((conns (mapcar #'car results)))
+          (and (= 1 maker-calls)
+               (= 2 (hash-table-count table))
+               (= 1 (count t results :key #'cdr))
+               (eq (first conns) (second conns))
+               (cl-pnet-quic::quic-connection-p (first conns))))))))
 
 (regression connection-table-prune-drops-both-keys
   "pruning a connection left its second CID key in the table"
   ;; A connection is registered under the client's DCID and our SCID. Dropping
   ;; one key leaves the other pointing at a connection the sweep believes it
   ;; removed, which is a leak and a stale lookup.
-  (let ((saved cl-pnet-quic::*quic-connections*)
-        (table (make-hash-table :test 'equal)))
-    (unwind-protect
-         (progn
-           (setf cl-pnet-quic::*quic-connections* table)
-           (let ((conn (make-quic-connection
-                        :role :server
-                        :dcid (cl-pnet-quic::make-quic-cid :bytes (u8 '(1 2 3 4)))
-                        :scid (cl-pnet-quic::make-quic-cid :bytes (u8 '(5 6 7 8))))))
-             (multiple-value-bind (got created)
-                 (cl-pnet-quic::quic-connection-table-add
-                  "dcid" "scid" (lambda () conn))
-               (and created
-                    (eq conn got)
-                    (= 2 (hash-table-count table))
-                    (= 1 (length (cl-pnet-quic::quic-connection-table-prune
-                                  (lambda (c) (eq c conn)))))
-                    (zerop (hash-table-count table))))))
-      (setf cl-pnet-quic::*quic-connections* saved))))
+  (let* ((table (make-hash-table :test 'equal))
+         (cl-pnet-quic::*quic-connections* table))
+    (let ((conn (make-quic-connection
+                 :role :server
+                 :dcid (cl-pnet-quic::make-quic-cid :bytes (u8 '(1 2 3 4)))
+                 :scid (cl-pnet-quic::make-quic-cid :bytes (u8 '(5 6 7 8))))))
+      (multiple-value-bind (got created)
+          (cl-pnet-quic::quic-connection-table-add
+           "dcid" "scid" (lambda () conn))
+        (and created
+             (eq conn got)
+             (= 2 (hash-table-count table))
+             (= 1 (length (cl-pnet-quic::quic-connection-table-prune
+                           (lambda (c) (eq c conn)))))
+             (zerop (hash-table-count table)))))))
 
 (regression connection-table-snapshot-survives-concurrent-mutation
   "a sweep saw a half-written table slot instead of a connection"
@@ -268,33 +264,30 @@ silent until the file fails to load."
   ;; QUIC-CONNECTION": a maintenance sweep walking the table while another
   ;; worker inserted or removed an entry. Snapshots must only ever yield real
   ;; connection objects, whatever the mutator is doing.
-  (let ((saved cl-pnet-quic::*quic-connections*)
-        (table (make-hash-table :test 'equal))
-        (bad nil))
-    (unwind-protect
-         (progn
-           (setf cl-pnet-quic::*quic-connections* table)
-           (let* ((conn (make-quic-connection
-                         :role :server
-                         :dcid (cl-pnet-quic::make-quic-cid :bytes (u8 '(1 2 3 4)))
-                         :scid (cl-pnet-quic::make-quic-cid :bytes (u8 '(5 6 7 8)))))
-                  (mutator
-                   (bordeaux-threads:make-thread
-                    (lambda ()
-                      (loop for i from 0 below 5000
-                            do (setf (cl-pnet-quic::quic-connection-table-get
-                                      (format nil "k~D" i))
-                                     conn)
-                               (when (> i 500)
-                                 (cl-pnet-quic::quic-connection-table-remhash
-                                  (format nil "k~D" (- i 500)))))))))
-             (dotimes (i 2000)
-               (dolist (c (cl-pnet-quic::quic-connection-table-connections))
-                 (unless (cl-pnet-quic::quic-connection-p c)
-                   (setf bad t))))
-             (bordeaux-threads:join-thread mutator)
-             (not bad)))
-      (setf cl-pnet-quic::*quic-connections* saved))))
+  (let* ((table (make-hash-table :test 'equal))
+         (cl-pnet-quic::*quic-connections* table)
+         (bad nil))
+    (let* ((conn (make-quic-connection
+                  :role :server
+                  :dcid (cl-pnet-quic::make-quic-cid :bytes (u8 '(1 2 3 4)))
+                  :scid (cl-pnet-quic::make-quic-cid :bytes (u8 '(5 6 7 8)))))
+           (mutator
+            (bordeaux-threads:make-thread
+             (lambda ()
+               (let ((cl-pnet-quic::*quic-connections* table))
+                 (loop for i from 0 below 5000
+                       do (setf (cl-pnet-quic::quic-connection-table-get
+                                 (format nil "k~D" i))
+                                conn)
+                          (when (> i 500)
+                            (cl-pnet-quic::quic-connection-table-remhash
+                             (format nil "k~D" (- i 500))))))))))
+      (dotimes (i 2000)
+        (dolist (c (cl-pnet-quic::quic-connection-table-connections))
+          (unless (cl-pnet-quic::quic-connection-p c)
+            (setf bad t))))
+      (bordeaux-threads:join-thread mutator)
+      (not bad))))
 
 (defun run-parser-regressions ()
   "Run every regression case. Returns a list of (NAME PASSED DETAIL)."
