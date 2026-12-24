@@ -729,6 +729,18 @@ spin on its hangup at worst.  Returns T when it closed the handle."
     (let* ((fd (puma-connection-handle-fd handle))
            (len (length data))
            (wq (puma-connection-handle-write-queue handle)))
+      (when (cht-gethash connection *puma-connecting*)
+        ;; A send on a socket whose connect is still in flight cannot be
+        ;; attempted here.  Linux reports EAGAIN, but FreeBSD returns
+        ;; ENOTCONN while the socket is not yet connected, and a relay that
+        ;; forwards a client's first bytes to an upstream connection created
+        ;; moments earlier hits exactly that window.  Queue the payload; the
+        ;; connection is already registered writable, and connect completion
+        ;; flushes the queue before ON-CONNECT can add to it.
+        (multiple-value-bind (qvec qoff qend)
+            (%own-write-tail data 0 len)
+          (%puma-queue-append handle qvec qoff qend on-error on-write))
+        (return-from tcp-write/puma t))
       (cond
         (wq
          (multiple-value-bind (qvec qoff qend)
@@ -885,11 +897,23 @@ spin on its hangup at worst.  Returns T when it closed the handle."
             (cht-remhash connection *puma-connecting*)
             (setf (puma-connection-handle-read-cb handle)
                   (%connection-read-cb (puma-connect-state-read-cb state)))
-            (ignore-errors
-              (cl-puma:puma-modify-socket (ensure-puma) fd fd cl-puma:+puma-readable+))
-            (let ((on-connect (puma-connect-state-on-connect state)))
-              (when on-connect
-                (funcall on-connect connection))))))))))
+            (let ((has-writes
+                    (not (null (puma-connection-handle-write-queue handle)))))
+              (ignore-errors
+                (cl-puma:puma-modify-socket
+                 (ensure-puma) fd fd (puma-interest t has-writes))))
+            ;; Flush data queued while the connect was in flight.  FreeBSD
+            ;; reports ENOTCONN for a send on a connecting socket, so
+            ;; TCP-WRITE/PUMA queues instead of sending until this point.
+            ;; Sending the queue before ON-CONNECT keeps earlier writes ahead
+            ;; of whatever that callback submits.
+            (when (puma-connection-handle-write-queue handle)
+              (try-flush-puma-write-queue fd))
+            (when (and (not (connection-closed connection))
+                       (%puma-fd-owner-p fd connection handle))
+              (let ((on-connect (puma-connect-state-on-connect state)))
+                (when on-connect
+                  (funcall on-connect connection)))))))))))
 
 (defun perform-puma-connect (conn address port read-cb on-connect on-error)
   (multiple-value-bind (addr addrlen)
