@@ -225,3 +225,46 @@ connect callback never ran. Retry code does exactly this replacement."
       (cl-pnet:close-listener echo-listener)
       (cl-pnet:drain-close-callbacks))))
 
+#+(or win32 windows mswindows mingw32 mingw64
+      bsd freebsd darwin netbsd openbsd)
+(test puma-add-socket-wakes-poll
+  "Registering a socket from another thread interrupts a sleeping poll.
+
+The Windows select backend rebuilds its descriptor sets on the loop thread
+only when the poll starts, and kqueue changes from another thread need not
+wake a blocked kevent.  Without an explicit wake, a newly registered socket
+is not watched until an unrelated timer or event wakes the loop."
+  (let* ((puma (cl-puma:make-puma))
+         (sock (cl-pnet-sockets:c-socket
+                cl-pnet-sockets:+af-inet+
+                cl-pnet-sockets:+sock-dgram+
+                cl-pnet-sockets:+ipproto-udp+))
+         (result :unfinished)
+         (thread nil))
+    (unwind-protect
+         (progn
+           (is (cl-pnet-sockets:socket-valid-p sock)
+               "could not create the socket to register")
+           (setf thread
+                 (bt:make-thread
+                  (lambda ()
+                    (setf result (cl-puma:puma-poll puma 2000)))))
+           ;; Give the poll thread time to enter the kernel wait.
+           (sleep 0.15)
+           (let ((start (get-internal-real-time)))
+             (cl-puma:puma-add-socket puma sock sock cl-puma:+puma-readable+)
+             (bt:join-thread thread)
+             (let ((elapsed (/ (- (get-internal-real-time) start)
+                               internal-time-units-per-second)))
+               (is (< elapsed 1.0)
+                   "a sleeping poll took ~,3Fs after another thread registered a socket"
+                   elapsed)
+               (is (>= result 1)
+                   "the poll reported ~S events after the wake" result))))
+      (when (and thread (bt:thread-alive-p thread))
+        (cl-puma:puma-wake puma)
+        (bt:join-thread thread))
+      (cl-puma:destroy-puma puma)
+      (when (cl-pnet-sockets:socket-valid-p sock)
+        (cl-pnet-sockets:c-close sock)))))
+

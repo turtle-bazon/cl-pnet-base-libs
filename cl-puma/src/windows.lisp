@@ -109,6 +109,12 @@
 (defun puma-add-socket (puma fd token events)
   (declare (ignore token))
   (push (list fd events) (gethash puma *puma-registrations*))
+  ;; select() builds its descriptor sets from *PUMA-REGISTRATIONS* on the
+  ;; loop thread, so adding a socket from another thread must wake a sleeping
+  ;; poll; the new descriptor is otherwise not watched until the next timer
+  ;; or unrelated event (seen on Windows as fresh connections stalling until
+  ;; their request timeout).
+  (puma-wake puma)
   (values t 0))
 
 (defun puma-modify-socket (puma fd token events)
@@ -118,6 +124,10 @@
   ;; interest.  The car of each registration is already the fd.
   (let ((reg (assoc fd (gethash puma *puma-registrations*))))
     (when reg (setf (second reg) events)))
+  ;; An interest change (for example arming writes on a connection whose
+  ;; read interest was registered) also has to wake select to rebuild its
+  ;; sets, since the kernel does not see the new interest until then.
+  (puma-wake puma)
   (values t 0))
 
 (defun puma-remove-socket (puma fd)

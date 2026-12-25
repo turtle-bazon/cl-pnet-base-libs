@@ -5,7 +5,7 @@
   :license "GPL-3.0-or-later"
   ;; CL-PNET is loaded by the runner with :PNET-BACKEND-PUMA pushed; it is
   ;; named here because the tests reach into the adapter it compiles.
-  :depends-on ("cl-puma" "cl-pnet" "fiveam" "cffi")
+  :depends-on ("cl-puma" "cl-pnet" "fiveam" "cffi" "bordeaux-threads")
   :serial t
   :components ((:module "tests"
                 :serial t

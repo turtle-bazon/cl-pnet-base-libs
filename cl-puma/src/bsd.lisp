@@ -248,7 +248,11 @@ This is the single owner of CHANGES; callers must not free them again."
 (defun puma-add-socket (puma fd token events)
   "Register FD with TOKEN and cl-puma interest EVENTS."
   (let ((changes (%puma-interest-changes fd token events :modify nil)))
-    (%apply-kevent-changes puma changes)))
+    (multiple-value-prog1 (%apply-kevent-changes puma changes)
+      ;; kqueue changes made by another thread do not necessarily wake a
+      ;; blocked kevent(), so the loop has to be told explicitly to re-poll
+      ;; with the new registration.
+      (puma-wake puma))))
 
 (defun %puma-delete-filter (puma fd token filter)
   "Delete FILTER from FD, ignoring ENOENT.  One syscall per filter.
@@ -265,7 +269,10 @@ delete on its own makes a missing filter harmless."
   (%puma-delete-filter puma fd token +evfilt-read+)
   (%puma-delete-filter puma fd token +evfilt-write+)
   (let ((changes (%puma-interest-changes fd token events :modify nil)))
-    (%apply-kevent-changes puma changes)))
+    (multiple-value-prog1 (%apply-kevent-changes puma changes)
+      ;; As in PUMA-ADD-SOCKET: a thread changing interest may not be the
+      ;; loop thread waiting in kevent().
+      (puma-wake puma))))
 
 (defun puma-remove-socket (puma fd)
   "Delete both read and write registrations for FD."
