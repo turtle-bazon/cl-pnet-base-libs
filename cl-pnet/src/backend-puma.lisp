@@ -33,7 +33,14 @@
   "Guards creation of *PUMA* so two threads cannot make two multiplexers.")
 
 (defvar *puma-registry-lock* (bt:make-lock)
-  "Guards fd tables and stop/run flags. Each timer heap has its own lock.")
+  "Guards fd tables. Each timer heap has its own lock.")
+
+(defvar *puma-loop-state-lock* (bt:make-lock "puma-loop-state")
+  "Serializes loop entry/exit state with cross-thread stop requests.
+
+Without this, a stop from another thread that races a loop leaving can arm
+*PUMA-STOP-REQUESTED* after the loop has cleared it.  The next run then sees
+the stale flag at entry and returns without dispatching anything.")
 
 ;;; Foreign-thread work queue.
 ;;;
@@ -1835,35 +1842,41 @@ still queued report their ON-ERROR, then close the handle."
 
 (defun event-loop-run/puma ()
   (declare (optimize (speed 3) (safety 0) (debug 0)))
-  ;; Refuse a second concurrent run on the singular shared loop, like the
-  ;; libev and libuv backends: two threads inside one multiplexer corrupt
-  ;; its state. Per-thread builds give every thread its own loop and have
-  ;; nothing to refuse.
-  (when (and (not *per-thread-loops-p*)
-             (puma-loop-running-p)
-             (puma-loop-thread)
-             (not (eq (puma-loop-thread) (bt:current-thread))))
-    (error "CL-PNET:EVENT-LOOP-RUN entered while the puma event loop is already running on another thread. The loop is singular per process."))
-  (when (and  (puma-loop-running-p)
-              (puma-loop-thread)
-             (not (bt:thread-alive-p  (puma-loop-thread))))
-    (setf  (puma-loop-running-p) nil
-           (puma-loop-thread) nil
-           (puma-stop-requested-p) nil))
   ;; Per-thread: allow multiple threads to run the loop simultaneously.
   (ensure-puma)
   nil
   (finish-output *error-output*)
-  (let ((was  (puma-loop-running-p))
-        (was-thread  (puma-loop-thread))
-        (stop-already-requested  (puma-stop-requested-p)))
-    (setf  (puma-loop-thread) (bt:current-thread)
-           (puma-loop-running-p) t
-           (puma-stop-requested-p) nil)
+  (let ((current (bt:current-thread))
+        (was nil)
+        (was-thread nil)
+        (stop-already-requested nil))
+    (bt:with-lock-held (*puma-loop-state-lock*)
+      ;; Refuse a second concurrent run on the singular shared loop, like the
+      ;; libev and libuv backends: two threads inside one multiplexer corrupt
+      ;; its state. Per-thread builds give every thread its own loop and have
+      ;; nothing to refuse.
+      (when (and (not *per-thread-loops-p*)
+                 (puma-loop-running-p)
+                 (puma-loop-thread)
+                 (not (eq (puma-loop-thread) current)))
+        (error "CL-PNET:EVENT-LOOP-RUN entered while the puma event loop is already running on another thread. The loop is singular per process."))
+      (when (and (puma-loop-running-p)
+                 (puma-loop-thread)
+                 (not (bt:thread-alive-p (puma-loop-thread))))
+        (setf (puma-loop-running-p) nil
+              (puma-loop-thread) nil
+              (puma-stop-requested-p) nil))
+      (setf was (puma-loop-running-p)
+            was-thread (puma-loop-thread)
+            stop-already-requested (puma-stop-requested-p)
+            (puma-loop-thread) current
+            (puma-loop-running-p) t
+            (puma-stop-requested-p) nil))
     (if stop-already-requested
-        (setf  (puma-stop-requested-p) nil
-               (puma-loop-running-p) was
-               (puma-loop-thread) was-thread)
+        (bt:with-lock-held (*puma-loop-state-lock*)
+          (setf (puma-stop-requested-p) nil
+                (puma-loop-running-p) was
+                (puma-loop-thread) was-thread))
         (unwind-protect
              (loop
                (when *puma-signal-mask-dirty*
@@ -1876,11 +1889,12 @@ still queued report their ON-ERROR, then close the handle."
                    (puma-run-due-timers)
                    (%puma-run-foreign-queue)
                    (%puma-run-key-fires)
-                   (when  (puma-stop-requested-p)
+                   (when (puma-stop-requested-p)
                      (return)))))
-          (setf  (puma-stop-requested-p) nil
-                 (puma-loop-running-p) was
-                 (puma-loop-thread) was-thread)))))
+          (bt:with-lock-held (*puma-loop-state-lock*)
+            (setf (puma-stop-requested-p) nil
+                  (puma-loop-running-p) was
+                  (puma-loop-thread) was-thread))))))
 
 (defun event-loop-run-once/puma ()
   "Run the puma event loop once (non-blocking)."
@@ -1891,29 +1905,42 @@ still queued report their ON-ERROR, then close the handle."
     (%puma-run-key-fires)))
 
 (defun event-loop-stop/puma ()
-  (cond
-    ((eq *puma-loop-callback-thread* (bt:current-thread))
-     (setf  (puma-stop-requested-p) t))
-    ((eq  (puma-loop-thread) (bt:current-thread))
-     (setf  (puma-stop-requested-p) t))
-    (t
-     (when (or  (puma-loop-running-p)  (puma-loop-thread))
-       (bt:with-lock-held (*puma-registry-lock*)
-         (setf  (puma-stop-requested-p) t))
-       (ensure-puma)
-       nil
-       (finish-output *error-output*)
-       (cl-puma:puma-wake (puma-for-thread))
-       ;; One wake is a hint, not a delivery: repeat until the loop has
-       ;; actually stopped, like the libuv backend does.
-       (loop repeat 200
-             while (and (or  (puma-loop-running-p)  (puma-loop-thread))
-                         (puma-stop-requested-p))
-             do (sleep 0.01)
-                (when (and (or  (puma-loop-running-p)  (puma-loop-thread))
-                            (puma-stop-requested-p))
-                  (ensure-puma)
-                  (cl-puma:puma-wake (puma-for-thread)))))))
+  (let ((current (bt:current-thread)))
+    (cond
+      ((eq *puma-loop-callback-thread* current)
+       (bt:with-lock-held (*puma-loop-state-lock*)
+         (setf (puma-stop-requested-p) t)))
+      ((eq (puma-loop-thread) current)
+       (bt:with-lock-held (*puma-loop-state-lock*)
+         (when (eq (puma-loop-thread) current)
+           (setf (puma-stop-requested-p) t))))
+      (t
+       (let ((armed nil))
+         ;; Arm the flag only while a loop still claims the state.  Checking
+         ;; and setting under the same lock as event-loop-run's cleanup makes
+         ;; it impossible for a late stop to leave a stale request for the
+         ;; next run.
+         (bt:with-lock-held (*puma-loop-state-lock*)
+           (when (or (puma-loop-running-p) (puma-loop-thread))
+             (setf (puma-stop-requested-p) t
+                   armed t)))
+         (when armed
+           (ensure-puma)
+           nil
+           (finish-output *error-output*)
+           (cl-puma:puma-wake (puma-for-thread))
+           ;; One wake is a hint, not a delivery: repeat until the loop has
+           ;; actually stopped, like the libuv backend does.
+           (loop repeat 200
+                 while (bt:with-lock-held (*puma-loop-state-lock*)
+                         (and (or (puma-loop-running-p) (puma-loop-thread))
+                              (puma-stop-requested-p)))
+                 do (sleep 0.01)
+                    (when (bt:with-lock-held (*puma-loop-state-lock*)
+                            (and (or (puma-loop-running-p) (puma-loop-thread))
+                                 (puma-stop-requested-p)))
+                      (ensure-puma)
+                      (cl-puma:puma-wake (puma-for-thread)))))))))
   (values))
 
 
