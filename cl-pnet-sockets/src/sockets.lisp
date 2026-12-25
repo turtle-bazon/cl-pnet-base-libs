@@ -389,7 +389,13 @@ caller did not look at."
 ;;; expression as the send so both come from the one syscall result.
 #+(and ecl (or win32 windows))
 (progn
-  (ffi:clines "#include <winsock2.h>")
+  ;; The header is only needed by the C compiler branch.  A plain top-level
+  ;; FFI:CLINES ends up in bytecode fasls too, where loading it fails because
+  ;; the interpreter cannot process CLINES.  A bytecode build does not emit
+  ;; the inline C at all, so its branch needs nothing from winsock2.h.
+  (ext:with-backend
+    :bytecodes nil
+    :c/c++ (ffi:clines "#include <winsock2.h>"))
   (defun send-with-errno (fd buf len flags)
     (ext:with-backend
       :bytecodes

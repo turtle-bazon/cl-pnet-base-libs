@@ -18,6 +18,15 @@
 ;;; Run: sbcl --non-interactive --load tests/check-no-leaks.lisp -- 18443 18501
 
 (require :asdf)
+
+;; On ECL builds that default to the bytecode compiler, the systems under
+;; test include inline FFI for the C backend.  Turn it on before compiling
+;; them, matching pnet-backend.lisp so this standalone check runs the same
+;; configuration as the rest of the suite.
+#+ecl
+(when (member :ecl-bytecmp *features*)
+  (funcall (find-symbol "INSTALL-C-COMPILER" :ext)))
+
 (push (merge-pathnames "cl-pnet-sockets/"
                        (uiop:ensure-directory-pathname (or (uiop:getenv "CL_PNET_ROOT")
                                      (and *load-truename*
