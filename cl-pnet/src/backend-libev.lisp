@@ -242,7 +242,8 @@ per writable event."
                (on-write (car (cddddr chunk)))
                (remaining (- total offset))
                (scratch (ensure-scratch fd remaining)))
-          (let ((n (%send-from-vector fd vec offset remaining scratch)))
+          (multiple-value-bind (n err)
+              (%send-from-vector fd vec offset remaining scratch)
             (cond
               ((>= n remaining)
                ;; Chunk fully sent — advance to next.
@@ -294,18 +295,17 @@ per writable event."
                (return))
 (t
                  ;; EAGAIN or error — check which.
-                 (let ((err (cl-pnet-sockets:c-errno)))
-                   (if (= err cl-pnet-sockets:+eagain+)
-                       ;; EAGAIN — stop draining, will retry on next EV_WRITE.
-                       (return)
-                       ;; Real error — clear queue, call on-error, close.
-                       (progn
-                         (let ((on-error (car (cdddr chunk))))
-                           (setf (ev-handle-write-queue handle) nil
-                                 (ev-handle-write-queue-tail handle) nil)
-                           (ev-read-interest-only fd watcher)
-                           (when on-error (funcall on-error (- err))))
-                         (return))))))))))))
+                 (if (= err cl-pnet-sockets:+eagain+)
+                     ;; EAGAIN — stop draining, will retry on next EV_WRITE.
+                     (return)
+                     ;; Real error — clear queue, call on-error, close.
+                     (progn
+                       (let ((on-error (car (cdddr chunk))))
+                         (setf (ev-handle-write-queue handle) nil
+                               (ev-handle-write-queue-tail handle) nil)
+                         (ev-read-interest-only fd watcher)
+                         (when on-error (funcall on-error (- err))))
+                       (return)))))))))))
 
 ;;; ---- callback ----
 
@@ -1377,7 +1377,8 @@ fd-still-ours-p agrees and stays as the descriptor-level guard."
       (return-from tcp-write/libev t))
     ;; Try immediate send.
     (let* ((scratch (ensure-scratch fd len)))
-      (let ((n (%send-from-vector fd data 0 len scratch)))
+      (multiple-value-bind (n err)
+          (%send-from-vector fd data 0 len scratch)
         (cond
           ((>= n len)
            ;; Fully sent.
@@ -1393,21 +1394,20 @@ fd-still-ours-p agrees and stays as the descriptor-level guard."
            (queue-write-rearm connection handle fd watcher)
            t)
           (t
-           (let ((err (cl-pnet-sockets:c-errno)))
-             (if (= err cl-pnet-sockets:+eagain+)
-                  ;; EAGAIN — queue all of DATA, in a form the queue owns.
-                  (progn
-                    (multiple-value-bind (qvec qoff qend)
-                        (%own-write-tail data 0 len)
-                      (let ((cell (list (list qvec qoff qend on-error on-write))))
-                        (setf (ev-handle-write-queue handle) cell
-                              (ev-handle-write-queue-tail handle) cell)))
-                    (queue-write-rearm connection handle fd watcher)
-                    t)
-                   ;; Real error.
-                   (progn
-                     (when on-error (funcall on-error (- err)))
-                      nil))))))))))
+           (if (= err cl-pnet-sockets:+eagain+)
+                ;; EAGAIN — queue all of DATA, in a form the queue owns.
+                (progn
+                  (multiple-value-bind (qvec qoff qend)
+                      (%own-write-tail data 0 len)
+                    (let ((cell (list (list qvec qoff qend on-error on-write))))
+                      (setf (ev-handle-write-queue handle) cell
+                            (ev-handle-write-queue-tail handle) cell)))
+                  (queue-write-rearm connection handle fd watcher)
+                  t)
+                 ;; Real error.
+                 (progn
+                   (when on-error (funcall on-error (- err)))
+                    nil)))))))))
 
 ;;; ---- tcp-connect ----
 

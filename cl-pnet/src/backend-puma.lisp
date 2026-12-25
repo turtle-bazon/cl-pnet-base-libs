@@ -749,7 +749,8 @@ spin on its hangup at worst.  Returns T when it closed the handle."
          t)
         (t
          (let ((scratch (puma-ensure-scratch fd len)))
-           (let ((n (%send-from-vector fd data 0 len scratch)))
+           (multiple-value-bind (n err)
+               (%send-from-vector fd data 0 len scratch)
              (cond
                ((>= n len)
                 (when on-write (funcall on-write len))
@@ -763,19 +764,18 @@ spin on its hangup at worst.  Returns T when it closed the handle."
                                               (puma-interest t t)))
                 t)
                (t
-                (let ((err (cl-pnet-sockets:c-errno)))
-                  (cond
-                    ((= err cl-pnet-sockets:+eagain+)
-                     (multiple-value-bind (qvec qoff qend)
-                         (%own-write-tail data 0 len)
-                       (%puma-queue-append handle qvec qoff qend on-error on-write))
-                     (ignore-errors
-                       (cl-puma:puma-modify-socket (ensure-puma) fd fd
-                                                   (puma-interest t t)))
-                     t)
-                    (t
-                     (when on-error (funcall on-error (- err)))
-                     nil))))))))))))
+                (cond
+                  ((= err cl-pnet-sockets:+eagain+)
+                   (multiple-value-bind (qvec qoff qend)
+                       (%own-write-tail data 0 len)
+                     (%puma-queue-append handle qvec qoff qend on-error on-write))
+                   (ignore-errors
+                     (cl-puma:puma-modify-socket (ensure-puma) fd fd
+                                                 (puma-interest t t)))
+                   t)
+                  (t
+                   (when on-error (funcall on-error (- err)))
+                   nil)))))))))))
 
 (defun try-flush-puma-write-queue (fd)
   (declare (type fixnum fd))
@@ -805,7 +805,8 @@ spin on its hangup at worst.  Returns T when it closed the handle."
                  (on-write (fifth entry))
                  (remaining (- len offset))
                  (scratch (puma-ensure-scratch fd remaining)))
-            (let ((n (%send-from-vector fd data offset remaining scratch)))
+            (multiple-value-bind (n err)
+                (%send-from-vector fd data offset remaining scratch)
             (cond
               ((>= n remaining)
                (let ((rest (cdr wq)))
@@ -829,17 +830,16 @@ spin on its hangup at worst.  Returns T when it closed the handle."
                (setf (second (car wq)) (+ offset n))
                (return))
               (t
-               (let ((err (cl-pnet-sockets:c-errno)))
-                 (cond
-                   ((= err cl-pnet-sockets:+eagain+) (return))
-                   (t
-                    (%puma-queue-clear handle)
-                    (puma-read-interest-only fd handle)
-                    (when on-error (funcall on-error (- err)))
-                    ;; The error may have been a deferred close's last
-                    ;; write; finish it now that the queue is empty.
-                    (%puma-finish-deferred-close fd handle)
-                    (return)))))))))))))
+               (cond
+                 ((= err cl-pnet-sockets:+eagain+) (return))
+                 (t
+                  (%puma-queue-clear handle)
+                  (puma-read-interest-only fd handle)
+                  (when on-error (funcall on-error (- err)))
+                  ;; The error may have been a deferred close's last
+                  ;; write; finish it now that the queue is empty.
+                  (%puma-finish-deferred-close fd handle)
+                  (return))))))))))))
 
 ;;; ---- TCP connect ----
 

@@ -12,6 +12,7 @@
            #:c-recv
            #:c-recvfrom
            #:c-send
+           #:send-with-errno
            #:c-sendto
            #:c-sendfile
            #:c-open

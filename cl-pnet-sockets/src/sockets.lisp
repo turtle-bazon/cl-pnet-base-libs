@@ -381,6 +381,46 @@ caller did not look at."
             "Current thread's errno value."
             (cffi:mem-ref (c-errno-location) :int)))
 
+;;; On Windows ECL a foreign call goes through libffi, and by the time a
+;;; second call to WSAGetLastError runs the thread's socket error has been
+;;; reset.  A non-blocking send that filled the socket buffer then looks
+;;; like a real error with errno 0: the write queue is dropped and the rest
+;;; of a response body never leaves.  Fetch the error inside the same C
+;;; expression as the send so both come from the one syscall result.
+#+(and ecl (or win32 windows))
+(progn
+  (ffi:clines "#include <winsock2.h>")
+  (defun send-with-errno (fd buf len flags)
+    (ext:with-backend
+      :bytecodes
+      (let ((result (c-send fd buf len flags)))
+        (values result (if (minusp result) (c-errno) 0)))
+      :c/c++
+      #+(or x86-64 x86_64 amd64 64-bit 64-bit-target x64 win64 arm64 aarch64)
+      (ffi:c-inline (fd buf len flags)
+                    (:unsigned-long-long :pointer-void :unsigned-int :int)
+                    (values :int :int)
+                    "{
+                       int r = send((SOCKET)#0, (const char *)#1, #2, #3);
+                       @(return 0) = r;
+                       @(return 1) = (r < 0) ? (int)WSAGetLastError() : 0;
+                     }"
+                    :side-effects t)
+      #-(or x86-64 x86_64 amd64 64-bit 64-bit-target x64 win64 arm64 aarch64)
+      (ffi:c-inline (fd buf len flags)
+                    (:unsigned-int :pointer-void :unsigned-int :int)
+                    (values :int :int)
+                    "{
+                       int r = send((SOCKET)#0, (const char *)#1, #2, #3);
+                       @(return 0) = r;
+                       @(return 1) = (r < 0) ? (int)WSAGetLastError() : 0;
+                     }"
+                    :side-effects t))))
+#-(and ecl (or win32 windows))
+(defun send-with-errno (fd buf len flags)
+  (let ((result (c-send fd buf len flags)))
+    (values result (if (minusp result) (c-errno) 0))))
+
 ;; EINTR is 4 on every system these backends run on, so the read loops can
 ;; spell it out; EAGAIN is not portable. Linux chose 11, the BSDs and macOS
 ;; kept the historical 35, and Winsock reports WSAEWOULDBLOCK (10035). Testing
@@ -713,11 +753,12 @@ COUNT is not -1."
             do (setf (cffi:mem-aref buffer :unsigned-char i)
                      (aref octets (+ start i))))
       (loop
-        (let ((result (c-send fd buffer count +msg-nosignal+)))
+        (multiple-value-bind (result errno)
+            (send-with-errno fd buffer count +msg-nosignal+)
           (cond
             ((not (minusp result)) (return (values result 0)))
-            ((eql (c-errno) 4))       ; EINTR: try again
-            (t (return (values result (c-errno))))))))))
+            ((eql errno 4))       ; EINTR: try again
+            (t (return (values result errno)))))))))
 
 (defun receive-octets (fd size)
   "Read up to SIZE octets from FD without blocking.

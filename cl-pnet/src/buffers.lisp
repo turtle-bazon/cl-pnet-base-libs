@@ -156,7 +156,7 @@ bytes free to move under the syscall."
     (declare (type (simple-array (unsigned-byte 8) (*)) data)
              (type fixnum index))
     (sb-sys:with-pinned-objects (data)
-      (cl-pnet-sockets:c-send
+      (cl-pnet-sockets:send-with-errno
        fd
        (cffi:make-pointer (+ (sb-sys:sap-int (sb-sys:vector-sap data))
                              index offset))
@@ -169,8 +169,8 @@ bytes free to move under the syscall."
     (dotimes (i len)
       (setf (cffi:mem-aref ptr :unsigned-char i)
             (aref vec (+ offset i))))
-    (cl-pnet-sockets:c-send fd ptr len
-                        cl-pnet-sockets:+msg-nosignal+)))
+    (cl-pnet-sockets:send-with-errno fd ptr len
+                                     cl-pnet-sockets:+msg-nosignal+)))
 
 (defun %own-write-tail (data start end)
   "Three values: an octet vector, an offset, and an end index, describing

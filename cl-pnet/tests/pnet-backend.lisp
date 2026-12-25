@@ -22,6 +22,12 @@
 
 (require :asdf)
 
+;; On ECL builds that default to the bytecode compiler, the backends' inline
+;; FFI needs the native C compiler.  Turn it on before any system is compiled.
+#+ecl
+(when (member :ecl-bytecmp *features*)
+  (funcall (find-symbol "INSTALL-C-COMPILER" :ext)))
+
 (defun pnet-test-backend-name ()
   "The backend named by PNET_BACKEND, defaulting to puma."
   (let ((name (or (uiop:getenv "PNET_BACKEND") "puma")))
