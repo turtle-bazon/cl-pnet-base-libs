@@ -779,6 +779,38 @@ port back removes the whole class, on both backends."
       (cl-pnet:close-listener listener)
       (cl-pnet:drain-close-callbacks))))
 
+#-(or win32 windows)
+(test machine-interfaces-list-loopback
+  "list-machine-interfaces returns every address with its flags.
+
+The loopback interface always exists and is up on a Unix host, so it is the
+one entry that can be asserted without depending on the machine's other
+interfaces.  The shape checks cover all entries: getifaddrs also returns
+address families we do not use, and a raw sockaddr must not leak into the
+list."
+  (multiple-value-bind (entries errno)
+      (cl-pnet-sockets:list-machine-interfaces)
+    (is (zerop errno))
+    (is (listp entries))
+    (is (plusp (length entries)))
+    (is (every (lambda (entry)
+                 (and (stringp (getf entry :name))
+                      (plusp (length (getf entry :name)))
+                      (member (getf entry :family) '(:ipv4 :ipv6))
+                      (stringp (getf entry :address))
+                      (plusp (length (getf entry :address)))
+                      (member (getf entry :up) '(t nil))
+                      (member (getf entry :loopback) '(t nil))
+                      (cl-pnet-sockets:address-literal-p
+                       (getf entry :address))))
+               entries))
+    (is (find-if (lambda (entry)
+                   (and (string= (getf entry :address) "127.0.0.1")
+                        (eq (getf entry :family) :ipv4)
+                        (getf entry :up)
+                        (getf entry :loopback)))
+                 entries))))
+
 (test ephemeral-udp-port
   "Same contract for UDP: port 0 binds something, and the socket says what."
   (let ((sock (cl-pnet:make-udp-socket "127.0.0.1" 0)))

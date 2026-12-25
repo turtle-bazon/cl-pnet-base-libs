@@ -929,6 +929,62 @@ closed rather than connecting unbound."
   (declare (ignore interface ipv6))
   (values nil 95))                       ; EOPNOTSUPP
 
+#-(or win32 windows)
+(defun list-machine-interfaces ()
+  "All IPv4 and IPv6 addresses assigned to this machine.
+
+Returns (VALUES INTERFACES ERRNO).  On success ERRNO is zero and INTERFACES
+is a list of plists, one per address:
+
+  (:name NAME :address TEXT :family :ipv4|:ipv6 :up BOOL :loopback BOOL)
+
+An interface with several addresses appears once per address.  Addresses of
+families other than IPv4 and IPv6 are omitted.  On failure INTERFACES is NIL
+and ERRNO is the system error number."
+  (cffi:with-foreign-object (head :pointer)
+    (setf (cffi:mem-ref head :pointer) (cffi:null-pointer))
+    (when (minusp (c-getifaddrs head))
+      (return-from list-machine-interfaces (values nil (c-errno))))
+    (let ((first (cffi:mem-ref head :pointer))
+          (entries nil))
+      (unwind-protect
+           (progn
+             (loop with node = first
+                   while (and node (not (cffi:null-pointer-p node)))
+                   do (let* ((type '(:struct ifaddrs))
+                             (name (cffi:foreign-slot-value node type 'ifa-name))
+                             (flags (cffi:foreign-slot-value node type 'ifa-flags))
+                             (addr (cffi:foreign-slot-value node type 'ifa-addr)))
+                        (when (and addr
+                                   (not (cffi:null-pointer-p addr))
+                                   name
+                                   (not (cffi:null-pointer-p name)))
+                          (let ((family (sockaddr-family addr)))
+                            (when (or (= family +af-inet+)
+                                      (= family +af-inet6+))
+                              (let ((text (if (= family +af-inet6+)
+                                              (sockaddr-in6-to-string addr)
+                                              (sockaddr-in-to-string addr))))
+                                (when text
+                                  (push (list
+                                         :name (cffi:foreign-string-to-lisp name)
+                                         :address text
+                                         :family (if (= family +af-inet6+)
+                                                     :ipv6 :ipv4)
+                                         :up (not (zerop (logand flags 1)))
+                                         :loopback
+                                         (not (zerop (logand flags 8))))
+                                        entries))))))
+                        (setf node
+                              (cffi:foreign-slot-value node type 'ifa-next))))
+             (values (nreverse entries) 0))
+        (c-freeifaddrs first)))))
+
+#+(or win32 windows)
+(defun list-machine-interfaces ()
+  "Windows has no getifaddrs enumeration: returns (VALUES NIL 95)."
+  (values nil 95))                       ; EOPNOTSUPP
+
 (defun connect-tcp (address port &key bind-address bind-interface)
   "Open a non-blocking TCP socket connected to ADDRESS:PORT.
 

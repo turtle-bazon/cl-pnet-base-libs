@@ -48,6 +48,7 @@
             #:sockaddr-to-string
             #:lookup-host-canonical
             #:lookup-host-addresses
+            #:list-machine-interfaces
             #:address-literal-p
             #:resolve-bind-address
             #:sockaddr-family
