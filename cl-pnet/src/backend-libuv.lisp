@@ -155,9 +155,12 @@ made here on the first read and freed with the socket.")
 ;;; flag, the queue of chunks waiting to go out, and the live handle pointer
 ;;; the pump submits with. These were four tables - two of them read twice per
 ;;; send, one of them written on every send with a value that cannot change.
-;;; One record is one lookup. Like every table here it is synchronized; the
-;;; compound read-modify-write of the chunk list itself is a separate,
-;;; pre-existing matter (see tcp-write/libuv).
+;;; One record is one lookup. The queue itself and IN-USE are shared between
+;;; the owning loop thread (completion/close) and foreign sender threads, so
+;;; every read-modify-write of them holds *UV-WRITE-LOCK*. A foreign append
+;;; used to copy the queue while the loop's completion replaced the slot with
+;;; the old tail, dropping the new chunk and stranding its callbacks: a
+;;; pooled HTTP/2 POST lost its DATA frame and the server waited forever.
 ;;;
 ;;; Per-connection state: (req . scratch . uvbuf), all allocated once, reused.
 ;;; req needs (+ req-size 16) bytes for the uv_write_t struct + stored
@@ -178,6 +181,14 @@ handle pointer while the queue is keyed by address; a foreign send records
 the handle before any state exists, which is why HANDLE and STATE are
 separate slots.")
 
+(defvar *uv-write-lock* (bt:make-lock "cl-pnet libuv write queue")
+  "Serialises each UV-WRITE record's chunk queue, IN-USE and STATE fields.
+
+The owning loop's write completion consumes the queue while foreign senders
+append to it; the read-modify-write of the queue and the completion's
+replacement of it must not interleave. User callbacks run outside this lock,
+so they may re-enter SEND-DATA, CLOSE or the event loop without deadlock.")
+
 ;;; Handles whose write state must not be freed yet because libuv still holds a
 ;;; pointer into it. Set by tcp-close while a write is in flight.
 (defvar *uv-write-free-after* (cl-cht:make-cht :test 'eq :mode :sharded))
@@ -193,16 +204,17 @@ their callbacks waiting for a write that will never be submitted.")
 ;; bytes kept only the oldest call's callbacks, so a second call's ON-WRITE
 ;; never fired.
 
-(defun ensure-uv-write (handle)
-  "HANDLE's UV-WRITE record, made on first use - no state in it yet."
+(defun %ensure-uv-write-locked (handle)
+  "HANDLE's UV-WRITE record, made on first use - no state in it yet.
+Caller holds *UV-WRITE-LOCK*."
   (let ((addr (cffi:pointer-address handle)))
     (or (cht-gethash addr *uv-writes*)
         (setf (cht-gethash addr *uv-writes*) (%make-uv-write handle)))))
 
-(defun uv-pending-chunks (record)
+(defun %uv-pending-chunks (record)
   "RECORD's queue as a list of chunks, or NIL when nothing is queued. Tolerates
 the #() empty marker and the old single-call shape from before the chunk
-queue."
+queue. Caller holds *UV-WRITE-LOCK*."
   (let ((pending (uv-write-pending record)))
     (cond ((null pending) nil)
           ((vectorp pending) nil)
@@ -210,31 +222,37 @@ queue."
           ((consp pending) pending)
           (t nil))))
 
-(defun uv-append-write-chunk (record data offset on-error on-write)
+(defun %uv-append-write-chunk-locked (record data offset on-error on-write)
   "Queue one SEND-DATA call's bytes behind whatever is already queued, keeping
-that call's own callbacks with it."
+that call's own callbacks with it. Caller holds *UV-WRITE-LOCK*."
   (setf (uv-write-pending record)
-        (append (uv-pending-chunks record)
+        (append (%uv-pending-chunks record)
                 (list (list data offset on-error on-write)))))
+
+(defun %uv-take-pending-locked (record)
+  "Remove and return RECORD's queued chunks. Caller holds *UV-WRITE-LOCK*."
+  (let ((chunks (%uv-pending-chunks record)))
+    (setf (uv-write-pending record) #())
+    chunks))
+
+(defun %uv-report-failed-chunks (chunks status)
+  "Report STATUS to CHUNKS' ON-ERROR callbacks, with no lock held."
+  (dolist (chunk chunks)
+    (let ((on-error (third chunk)))
+      (when on-error (safe-dispatch-callback on-error status)))))
 
 (defun uv-fail-pending-writes (record status)
   "Report STATUS to every queued call's ON-ERROR and drop the queue. A failed
 write poisons the rest: the connection is no good for them either, and leaving
 them queued would strand their callbacks with no write coming."
-  (let ((chunks (uv-pending-chunks record)))
-    (setf (uv-write-pending record) #())
-    (dolist (chunk chunks)
-      (let ((on-error (third chunk)))
-        (when on-error (safe-dispatch-callback on-error status))))))
+  (let ((chunks nil))
+    (bt:with-lock-held (*uv-write-lock*)
+      (setf chunks (%uv-take-pending-locked record)))
+    (%uv-report-failed-chunks chunks status)))
 
-(defun uv-ensure-write-state (handle)
-  "HANDLE's write record with its state made, created on first use. Returns
-the record, so the caller reads STATE, IN-USE and PENDING off it instead of
-paying a locked lookup for each."
-  (let* ((addr (cffi:pointer-address handle))
-         (record (or (cht-gethash addr *uv-writes*)
-                     (setf (cht-gethash addr *uv-writes*)
-                           (%make-uv-write handle)))))
+(defun %uv-ensure-write-state-locked (handle)
+  "HANDLE's UV-WRITE record with its state made. Caller holds *UV-WRITE-LOCK*."
+  (let ((record (%ensure-uv-write-locked handle)))
     (unless (uv-write-state record)
       ;; A foreign send may have queued chunks before any state existed (the
       ;; pump submits them right after ensuring it): only mark the queue empty
@@ -252,17 +270,29 @@ paying a locked lookup for each."
           (setf (uv-write-pending record) #()))))
     record))
 
-(defun uv-free-write-state (handle)
-  "Free HANDLE's foreign write memory and forget its record."
+(defun uv-ensure-write-state (handle)
+  "HANDLE's write record with its state made, created on first use."
+  (bt:with-lock-held (*uv-write-lock*)
+    (%uv-ensure-write-state-locked handle)))
+
+(defun %uv-free-write-state-locked (handle)
+  "Free HANDLE's foreign write memory and forget its record.
+Caller holds *UV-WRITE-LOCK*."
   (let* ((addr (cffi:pointer-address handle))
          (record (cht-gethash addr *uv-writes*))
          (state (and record (uv-write-state record))))
-    (when state
-      (cffi:foreign-free (car state))
-      (cffi:foreign-free (cadr state))
-      (cffi:foreign-free (cddr state))
+    (when record
+      (when state
+        (cffi:foreign-free (car state))
+        (cffi:foreign-free (cadr state))
+        (cffi:foreign-free (cddr state)))
       (cht-remhash addr *uv-write-free-after*)
       (cht-remhash addr *uv-writes*))))
+
+(defun uv-free-write-state (handle)
+  "Free HANDLE's foreign write memory and forget its record."
+  (bt:with-lock-held (*uv-write-lock*)
+    (%uv-free-write-state-locked handle)))
 
 ;;; ---- close-pending registry ----
 
@@ -760,9 +790,8 @@ see %deliver-closes-if-idle for why that is ever right."
 
 ;;; ---- fast bulk copy ----
 
-(declaim (inline %copy-ub8-to-foreign uv-ensure-write-state uv-ensure-read-buffer
-                   uv-free-write-state uv-free-read-state ensure-uv-read
-                   ensure-uv-write uv-pending-chunks))
+(declaim (inline %copy-ub8-to-foreign uv-ensure-read-buffer
+                   uv-free-read-state ensure-uv-read))
 
 (defun %copy-ub8-to-foreign (vec ptr len &optional (offset 0))
   (declare (type (vector (unsigned-byte 8)) vec)
@@ -886,50 +915,85 @@ see %deliver-closes-if-idle for why that is ever right."
   (declare (optimize (speed 3) (safety 0) (debug 0)))
   (let* ((handle-ptr (cffi:mem-ref req :pointer 0))
          (h-addr (cffi:pointer-address handle-ptr))
-         (record (cht-gethash h-addr *uv-writes*))
-         (chunks (and record (uv-pending-chunks record)))
-         (entry (first chunks)))
-    ;; Stale completion: the address has been reused by a new handle since
-    ;; this request was submitted, so the queue and state below would be the
-    ;; new handle's - driving its chunks on this (closing) handle and freeing
-    ;; its state. The old handle's user callbacks were already failed at its
-    ;; close; drop the completion.
-    (when (and record
-               (uv-write-handle record)
-               (cffi:pointer-eq (uv-write-handle record) handle-ptr))
-      (setf (uv-write-in-use record) nil)
-      (if (< status 0)
-          ;; The submission failed: nothing after it can go out on this
-          ;; connection either, so every queued call hears about it.
-          (uv-fail-pending-writes record status)
-          ;; Write succeeded — pending was already advanced in uv-start-write.
-          (cond ((null entry)
-                 ;; Nothing queued: a close dropped the queue while this was in
-                 ;; flight. The state goes when the close says so.
-                 (when (cht-gethash h-addr *uv-write-free-after*)
-                   (uv-free-write-state handle-ptr)))
-                ((> (- (length (first entry)) (second entry)) 0)
-                 ;; More of this call's chunk to submit.
-                 (uv-start-write handle-ptr))
-                (t
-                 ;; This call's chunk is fully consumed — report its own length,
-                 ;; then continue with the next call's chunk if there is one.
-                 (setf (uv-write-pending record) (rest chunks))
-                 (let ((on-write (fourth entry)))
-                   (when on-write
-                     (safe-dispatch-callback on-write (length (first entry)))))
-                 (if (uv-pending-chunks record)
-                     (uv-start-write handle-ptr)
-                     ;; A close that arrived mid-write was held back for this moment.
-                     (when (cht-gethash h-addr *uv-write-free-after*)
-                       (uv-free-write-state handle-ptr)))))))))
+         (mode nil)
+         (failed-chunks nil)
+         (failure-status nil)
+         (on-write nil)
+         (written 0))
+    (bt:with-lock-held (*uv-write-lock*)
+      (let ((record (cht-gethash h-addr *uv-writes*)))
+        ;; Stale completion: the address has been reused by a new handle since
+        ;; this request was submitted, so the queue and state below would be
+        ;; the new handle's - driving its chunks on this (closing) handle and
+        ;; freeing its state. The old handle's user callbacks were already
+        ;; failed at its close; drop the completion.
+        (when (and record
+                   (uv-write-handle record)
+                   (cffi:pointer-eq (uv-write-handle record) handle-ptr))
+          (setf (uv-write-in-use record) nil)
+          (if (< status 0)
+              ;; The submission failed: nothing after it can go out on this
+              ;; connection either, so every queued call hears about it.
+              (progn
+                (setf failed-chunks (%uv-take-pending-locked record)
+                      failure-status status
+                      mode :failed)
+                ;; A close requested while this write was in flight was held
+                ;; back for this moment; with no completion still outstanding
+                ;; the state can go now (otherwise it would leak).
+                (when (cht-gethash h-addr *uv-write-free-after*)
+                  (%uv-free-write-state-locked handle-ptr)))
+              ;; Write succeeded — the chunk offset was advanced in
+              ;; UV-START-WRITE before it was handed to libuv.
+              (let* ((chunks (%uv-pending-chunks record))
+                     (entry (first chunks)))
+                (cond
+                  ((null entry)
+                   ;; Nothing queued: a close dropped the queue while this was
+                   ;; in flight. The state goes when the close says so.
+                   (when (cht-gethash h-addr *uv-write-free-after*)
+                     (%uv-free-write-state-locked handle-ptr)))
+                  ((> (- (length (first entry)) (second entry)) 0)
+                   ;; More of this call's chunk to submit.
+                   (setf mode :start))
+                  (t
+                   ;; This call's chunk is fully consumed — report its own
+                   ;; length, then continue with the next call's chunk if there
+                   ;; is one.
+                   (setf (uv-write-pending record) (rest chunks)
+                         on-write (fourth entry)
+                         written (length (first entry))
+                         mode :after))))))))
+    (cond
+      ((eq mode :failed)
+       (%uv-report-failed-chunks failed-chunks failure-status))
+      ((eq mode :start)
+       (uv-start-write handle-ptr))
+      ((eq mode :after)
+       (when on-write
+         (safe-dispatch-callback on-write written))
+       ;; Start the next chunk after ON-WRITE has run, so a callback that
+       ;; queues more bytes or closes the connection sees the queue consistent.
+       (uv-start-write handle-ptr)
+       ;; A close that arrived mid-write was held back for this moment.
+       (bt:with-lock-held (*uv-write-lock*)
+         (let ((record (cht-gethash h-addr *uv-writes*)))
+           (when (and record
+                      (uv-write-handle record)
+                      (cffi:pointer-eq (uv-write-handle record) handle-ptr)
+                      (null (%uv-pending-chunks record))
+                      (not (uv-write-in-use record))
+                      (cht-gethash h-addr *uv-write-free-after*))
+             (%uv-free-write-state-locked handle-ptr))))))))
 
-(defun uv-start-write (handle)
+(defun %uv-start-write-locked (handle)
+  "Submit HANDLE's next queued chunk. Caller holds *UV-WRITE-LOCK*.
+Returns (VALUES FAILED-CHUNKS STATUS) when the queue has to be failed."
   (declare (optimize (speed 3) (safety 0) (debug 0)))
   (let* ((h-addr (cffi:pointer-address handle))
          (record (cht-gethash h-addr *uv-writes*))
          (in-use (and record (uv-write-in-use record)))
-         (entry (first (and record (uv-pending-chunks record)))))
+         (entry (first (and record (%uv-pending-chunks record)))))
     (when (and record (not in-use) entry)
       (let* ((data (first entry))
              (offset (second entry))
@@ -944,8 +1008,8 @@ see %deliver-closes-if-idle for why that is ever right."
         ;; scratch memory would be a use-after-free, so every queued call hears
         ;; about it instead.
         (unless state
-          (uv-fail-pending-writes record +uv-write-cancelled+)
-          (return-from uv-start-write nil))
+          (return-from %uv-start-write-locked
+            (values (%uv-take-pending-locked record) +uv-write-cancelled+)))
         ;; Advance this call's chunk BEFORE write — if write fails, the
         ;; callback fails the whole queue.
         (setf (second entry) (+ offset to-write))
@@ -958,7 +1022,17 @@ see %deliver-closes-if-idle for why that is ever right."
                                      (cffi:callback uv-write-cb))))
           (when (< r 0)
             (setf (uv-write-in-use record) nil)
-            (uv-fail-pending-writes record r)))))))
+            (return-from %uv-start-write-locked
+              (values (%uv-take-pending-locked record) r)))))))
+  (values nil nil))
+
+(defun uv-start-write (handle)
+  (declare (optimize (speed 3) (safety 0) (debug 0)))
+  (multiple-value-bind (failed status)
+      (bt:with-lock-held (*uv-write-lock*)
+        (%uv-start-write-locked handle))
+    (when failed
+      (%uv-report-failed-chunks failed status))))
 
 ;;; ---- connection callback (for uv_listen) ----
 
@@ -1337,25 +1411,38 @@ this thread, yet cheap to exclude) must never submit. Skips handles this
 loop no longer owns, too: the address may have been reused by another
 loop's handle since the flush was queued, and submitting that handle here
 is the cross-loop write this partitioning exists to prevent - the entry is
-dropped with the flush mark."
+dropped with the flush mark.
+
+Claiming the flush marks and reading the write records share the write
+lock with foreign sends: a send that queues after this snapshot sets its
+mark again, so clearing a mark can never swallow a concurrent wakeup and
+strand its chunks."
   (let ((addrs nil))
-    (cht-maphash (lambda (key present)
-               (declare (ignore present))
-               (when (and (consp key) (eql (car key) target))
-                 (push (cdr key) addrs)))
-             *uv-write-flush-needed*)
+    (bt:with-lock-held (*uv-write-lock*)
+      (cht-maphash (lambda (key present)
+                     (declare (ignore present))
+                     (when (and (consp key) (eql (car key) target))
+                       (push (cdr key) addrs)))
+                   *uv-write-flush-needed*)
+      (dolist (addr addrs)
+        (cht-remhash (cons target addr) *uv-write-flush-needed*)))
     (dolist (addr addrs)
-      (cht-remhash (cons target addr) *uv-write-flush-needed*)
-      (let* ((record (cht-gethash addr *uv-writes*))
-             (handle (and record (uv-write-handle record))))
-        (when (and record handle
-                   (eql (cht-gethash addr *uv-handle-owner*) target)
-                   (not (cht-gethash addr *uv-closed-handles*))
-                   (not (uv-write-in-use record))
-                   (not (uv-closing-p handle))
-                   (consp (uv-pending-chunks record)))
-          (uv-ensure-write-state handle)
-          (uv-start-write handle))))))
+      (let ((failed nil)
+            (status nil))
+        (bt:with-lock-held (*uv-write-lock*)
+          (let* ((record (cht-gethash addr *uv-writes*))
+                 (handle (and record (uv-write-handle record))))
+            (when (and record handle
+                       (eql (cht-gethash addr *uv-handle-owner*) target)
+                       (not (cht-gethash addr *uv-closed-handles*))
+                       (not (uv-write-in-use record))
+                       (not (uv-closing-p handle))
+                       (consp (%uv-pending-chunks record)))
+              (%uv-ensure-write-state-locked handle)
+              (multiple-value-setq (failed status)
+                (%uv-start-write-locked handle)))))
+        (when failed
+          (%uv-report-failed-chunks failed status))))))
 
 (defun pump-run-closes (target)
   "Perform TARGET loop's queued foreign-thread closes - see request-uv-close."
@@ -1806,7 +1893,7 @@ is exact where the entry is approximate."
 ;;; Try uv_try_write first (synchronous, no callback). If it can't send
 ;;; everything, queue remainder and use uv_write (async with callback).
 
-(defun tcp-write-foreign (handle h-addr data on-error on-write)
+(defun tcp-write-foreign (handle h-addr data on-error on-write connection)
   "Queue a send from off the owning loop's thread for that loop's pump.
 
 uv_try_write and uv_write from here race the loop's dispatch - the
@@ -1817,15 +1904,23 @@ callbacks exactly as for loop-thread sends."
   (let ((owner (cht-gethash h-addr *uv-handle-owner*)))
     (unless owner
       (error "CL-PNET: foreign write to unowned handle ~A" h-addr))
-    (let ((record (ensure-uv-write handle)))
-      (multiple-value-bind (qvec qoff)
-          (%own-write-tail data 0 (length data))
-        (uv-append-write-chunk record qvec qoff on-error on-write)))
-    (setf (cht-gethash (cons owner h-addr) *uv-write-flush-needed*) t)
-    (let ((pump (uv-owner-pump owner)))
-      (when pump
-        (cl-plibuv:uv-async-send pump))))
-  t)
+    (multiple-value-bind (qvec qoff)
+        (%own-write-tail data 0 (length data))
+      (let ((cancelled nil))
+        (bt:with-lock-held (*uv-write-lock*)
+          (if (connection-closed connection)
+              (setf cancelled t)
+              (let ((record (%ensure-uv-write-locked handle)))
+                (%uv-append-write-chunk-locked record qvec qoff on-error on-write)
+                (setf (cht-gethash (cons owner h-addr) *uv-write-flush-needed*) t))))
+        (if cancelled
+            (progn
+              (when on-error (funcall on-error +uv-write-cancelled+))
+              nil)
+            (let ((pump (uv-owner-pump owner)))
+              (when pump
+                (cl-plibuv:uv-async-send pump))
+              t))))))
 
 (defun %uv-buf-on (uvbuf vec len)
   "Point UVBUF at VEC's own LEN octets. The caller pins VEC across the
@@ -1880,57 +1975,90 @@ wrapper would point at the header instead of the bytes."
     ;; can race it.
     (when (uv-handle-foreign-p h-addr)
       (return-from tcp-write/libuv
-        (tcp-write-foreign handle h-addr data on-error on-write)))
-    ;; The state comes back from ensuring it: fetching it again on the line
-    ;; below was a second locked lookup for a value the call had just made.
-    (let* ((record (uv-ensure-write-state handle))
-           (state (uv-write-state record))
-           (in-use (uv-write-in-use record))
-           (has-pending (consp (uv-pending-chunks record))))
-      ;; Fast path: no pending data and no in-flight write — try synchronous send.
-      (when (and (not in-use) (not has-pending))
-        (let* ((uvbuf (cddr state))
-               ;; No copy, and no 256 KiB ceiling: UV_TRY_WRITE copies into
-               ;; the socket before it returns, so the caller's own bytes can
-               ;; back the uv_buf_t directly while the caller is pinned for the
-               ;; call. The scratch below stays for UV_WRITE, which outlives
-               ;; us and so cannot point at a vector that may move.
-               (n
-                #+sbcl
-                (sb-sys:with-pinned-objects (data)
-                  (%uv-buf-on uvbuf data len)
-                  (cl-plibuv:uv-try-write handle uvbuf 1))
-                #-sbcl
-                (let ((scratch (cadr state))
-                      (to-write (min len +uv-write-buf-size+)))
-                  (%copy-ub8-to-foreign data scratch to-write)
-                  (cl-plibuv:pnet-uv-buf-init uvbuf scratch to-write)
-                  (cl-plibuv:uv-try-write handle uvbuf 1))))
-          (cond
-              ((>= n len)
-               ;; Fully sent synchronously — no callback needed.
-               (when on-write (funcall on-write len))
-               (return-from tcp-write/libuv t))
-              ((>= n 0)
-               ;; Partial send — queue the remainder for async write, keeping
-               ;; this call's own callbacks with it. The remainder is copied
-               ;; when DATA is not a simple vector, so a read array cannot be
-               ;; overwritten by the next read while the write is pending.
-               (multiple-value-bind (qvec qoff)
-                   (%own-write-tail data n len)
-                 (uv-append-write-chunk record qvec qoff on-error on-write))
-               (uv-start-write handle)
-               (return-from tcp-write/libuv t)))
-            ;; Negative = EAGAIN or error — fall through to async path.
-            ))
-      ;; Slow path: queue this call behind whatever is already queued, keeping
-      ;; its own callbacks. Merging the bytes used to keep only the oldest
-      ;; call's callbacks, so the second and later ON-WRITEs never fired.
-      (multiple-value-bind (qvec qoff)
-          (%own-write-tail data 0 len)
-        (uv-append-write-chunk record qvec qoff on-error on-write))
-      (uv-start-write handle)
-      t))))
+        (tcp-write-foreign handle h-addr data on-error on-write connection)))
+    ;; The queue and the record's state are shared with foreign sends and
+    ;; foreign closes, so every check and update below happens under the write
+    ;; lock. User callbacks are reported after it is released.
+    (let ((cancelled nil)
+          (complete nil)
+          (written 0)
+          (failed nil)
+          (failure-status nil))
+      (bt:with-lock-held (*uv-write-lock*)
+        (if (connection-closed connection)
+            (setf cancelled t)
+            (let* ((record (%uv-ensure-write-state-locked handle))
+                   (state (uv-write-state record))
+                   (in-use (uv-write-in-use record))
+                   (has-pending (consp (%uv-pending-chunks record))))
+              ;; Fast path: no pending data and no in-flight write — try
+              ;; synchronous send.
+              (if (and (not in-use) (not has-pending))
+                  (let* ((uvbuf (cddr state))
+                         ;; No copy, and no 256 KiB ceiling: UV_TRY_WRITE
+                         ;; copies into the socket before it returns, so the
+                         ;; caller's own bytes can back the uv_buf_t directly
+                         ;; while the caller is pinned for the call. The scratch
+                         ;; below stays for UV_WRITE, which outlives us and so
+                         ;; cannot point at a vector that may move.
+                         (n
+                          #+sbcl
+                          (sb-sys:with-pinned-objects (data)
+                            (%uv-buf-on uvbuf data len)
+                            (cl-plibuv:uv-try-write handle uvbuf 1))
+                          #-sbcl
+                          (let ((scratch (cadr state))
+                                (to-write (min len +uv-write-buf-size+)))
+                            (%copy-ub8-to-foreign data scratch to-write)
+                            (cl-plibuv:pnet-uv-buf-init uvbuf scratch to-write)
+                            (cl-plibuv:uv-try-write handle uvbuf 1))))
+                    (cond
+                      ((>= n len)
+                       ;; Fully sent synchronously — no callback needed.
+                       (setf complete t written len))
+                      ((>= n 0)
+                       ;; Partial send — queue the remainder for async write,
+                       ;; keeping this call's own callbacks with it. The
+                       ;; remainder is copied when DATA is not a simple vector,
+                       ;; so a read array cannot be overwritten by the next
+                       ;; read while the write is pending.
+                       (multiple-value-bind (qvec qoff)
+                           (%own-write-tail data n len)
+                         (%uv-append-write-chunk-locked record qvec qoff
+                                                        on-error on-write))
+                       (multiple-value-setq (failed failure-status)
+                         (%uv-start-write-locked handle)))
+                      (t
+                       ;; Negative = EAGAIN or error — queue this call behind
+                       ;; whatever is already queued, keeping its own callbacks.
+                       (multiple-value-bind (qvec qoff)
+                           (%own-write-tail data 0 len)
+                         (%uv-append-write-chunk-locked record qvec qoff
+                                                        on-error on-write))
+                       (multiple-value-setq (failed failure-status)
+                         (%uv-start-write-locked handle)))))
+                  ;; Slow path: queue this call behind whatever is already
+                  ;; queued, keeping its own callbacks. Merging the bytes used
+                  ;; to keep only the oldest call's callbacks, so the second
+                  ;; and later ON-WRITEs never fired.
+                  (progn
+                    (multiple-value-bind (qvec qoff)
+                        (%own-write-tail data 0 len)
+                      (%uv-append-write-chunk-locked record qvec qoff
+                                                     on-error on-write))
+                    (multiple-value-setq (failed failure-status)
+                      (%uv-start-write-locked handle)))))))
+      (cond
+        (cancelled
+         (when on-error (funcall on-error +uv-write-cancelled+))
+         nil)
+        (failed
+         (%uv-report-failed-chunks failed failure-status)
+         t)
+        (complete
+         (when on-write (funcall on-write written))
+         t)
+        (t t))))))
 
 ;;; ---- TCP close ----
 
@@ -1996,14 +2124,16 @@ closing, and both answer NIL here rather than a number that means nothing."
     ;; connection. Hold the free until the last write completes, and report the
     ;; cancellation to the calls that will never be submitted rather than
     ;; leaving their callbacks waiting for a write that will never come.
-    (let ((record (cht-gethash addr *uv-writes*)))
-      (if (and record (uv-write-in-use record))
-          (progn
-            (setf (cht-gethash addr *uv-write-free-after*) t)
-            (uv-fail-pending-writes record +uv-write-cancelled+))
-          (progn
-            (when record (uv-fail-pending-writes record +uv-write-cancelled+))
-            (uv-free-write-state handle))))
+    (let ((failed nil))
+      (bt:with-lock-held (*uv-write-lock*)
+        (let ((record (cht-gethash addr *uv-writes*)))
+          (when record
+            (setf failed (%uv-take-pending-locked record))
+            (if (uv-write-in-use record)
+                (setf (cht-gethash addr *uv-write-free-after*) t)
+                (%uv-free-write-state-locked handle)))))
+      (when failed
+        (%uv-report-failed-chunks failed +uv-write-cancelled+)))
     (request-uv-close handle addr :tcp)
     (%deliver-closes-if-idle)
     t)))
