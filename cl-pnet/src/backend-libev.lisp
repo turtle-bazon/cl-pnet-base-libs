@@ -1595,9 +1595,24 @@ The caller owns FD until this function records it in the loop."
     (cl-pnet-sockets:set-tcp-keepalive fd)
     (cl-pnet-sockets:set-tcp-nodelay fd)
     (cl-pnet-sockets:set-tcp-quickack fd)
-    (cl-pnet-sockets:c-connect fd addr addrlen)
-    (cffi:foreign-free addr)
-    (perform-ev-connect-setup conn fd read-cb on-connect on-error)))
+    (let ((result (cl-pnet-sockets:c-connect fd addr addrlen))
+          (errno 0))
+      (when (minusp result)
+        (setf errno (cl-pnet-sockets:c-errno)))
+      (cffi:foreign-free addr)
+      ;; A non-blocking connect can fail synchronously (for example
+      ;; ENETUNREACH for a broadcast address) before there is any SO_ERROR to
+      ;; query. Treat in-progress and EINTR as pending, as CONNECT-TCP does;
+      ;; anything else has to be reported here instead of installing a socket
+      ;; that will never connect.
+      (if (and (minusp result)
+               (not (member errno '(4 36 37 114 115 10035 10036))))
+          (progn
+            (setf (connection-closed conn) t)
+            (cl-pnet-sockets:c-close fd)
+            (when on-error (funcall on-error (abs errno)))
+            conn)
+          (perform-ev-connect-setup conn fd read-cb on-connect on-error)))))
 
 (defun perform-unix-connect-creation (conn path read-cb on-connect on-error)
   "Connect CONN to the Unix-domain socket at PATH and watch it."
