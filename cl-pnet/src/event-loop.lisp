@@ -1,5 +1,30 @@
 (in-package #:cl-pnet)
 
+;;; Loop-start hooks.  Backends call %RUN-LOOP-START-HOOKS on their own thread
+;;; once the loop is marked running and before the first poll, so work that
+;;; arrived while no loop was running (for example a work-pool completion) can
+;;; be scheduled on the loops that just started.  Registered at load time by
+;;; LOOP-TASKS; kept here because this file is compiled before the backends.
+(defvar *loop-start-hooks* nil)
+(defvar *loop-start-hooks-lock* (bt:make-lock "cl-pnet loop start hooks"))
+
+(defun %register-loop-start-hook (function)
+  (bt:with-lock-held (*loop-start-hooks-lock*)
+    (pushnew function *loop-start-hooks* :test #'eq))
+  function)
+
+(defun %run-loop-start-hooks ()
+  "Run registered loop-start hooks on the calling (loop) thread."
+  (let ((hooks (bt:with-lock-held (*loop-start-hooks-lock*)
+                 (reverse *loop-start-hooks*))))
+    (dolist (hook hooks)
+      (handler-case (funcall (the function hook))
+        (error (e)
+          (ignore-errors
+           (format *error-output*
+                   "~&cl-pnet: loop-start hook failed: ~A~%" e)
+           (finish-output *error-output*)))))))
+
 #+(and (or pnet-backend-libuv windows) (not pnet-backend-puma))
 (progn
   (defvar *backend* :libuv)

@@ -61,7 +61,7 @@ caller can answer 503 instead of growing memory without bound.")
                        ok t))
              (error (e) (setf condition e)))
            (let ((item item) (result result) (condition condition) (ok ok))
-             (call-on-loop
+             (%call-on-loop-persistent
               (lambda ()
                 (if ok
                     (when (work-item-on-success item)

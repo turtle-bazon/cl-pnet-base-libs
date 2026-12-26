@@ -1731,7 +1731,10 @@ closed flag is what has to be asked rather than the field."
         (setf (ev-stop-requested-p) nil
               (ev-loop-running-p) was
               (ev-loop-thread) was-thread)
-        (unwind-protect (cl-plibev:ev-run (ensure-ev-loop) 0)
+        (unwind-protect
+             (progn
+               (%run-loop-start-hooks)
+               (cl-plibev:ev-run (ensure-ev-loop) 0))
       ;; The wakeup is deliberately left started: stopping it here, or in its
       ;; own callback, reintroduces per-wakeup start/stop churn from whichever
       ;; thread happens to ask, and that churn is what aborted the process.

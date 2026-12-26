@@ -2984,6 +2984,17 @@ thread, stopped after SECONDS should the test's own stop never come."
     (is (null (cl-pnet:call-on-loop (lambda () (setf ran t)))))
     (is (null ran))))
 
+(test loop-start-delivers-persistent-task
+  "A work-pool-style task posted before EVENT-LOOP-RUN runs once the loop starts."
+  (let ((ran-on nil)
+        (loop-thread (bt:current-thread)))
+    (is (eq t (cl-pnet::%call-on-loop-persistent
+               (lambda ()
+                 (setf ran-on (bt:current-thread))
+                 (cl-pnet:event-loop-stop)))))
+    (cl-pnet:event-loop-run)
+    (is (eq loop-thread ran-on))))
+
 (test call-on-loop-keeps-order-across-threads
   "Tasks posted from another thread run on the loop's thread, in order."
   (let ((seen '()) (threads '()) (loop-thread (bt:current-thread))

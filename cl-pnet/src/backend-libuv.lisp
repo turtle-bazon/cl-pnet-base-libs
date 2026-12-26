@@ -1605,6 +1605,7 @@ made before the handle exists is picked up when the loop starts."
                        stop-now t)
                  (setf *uv-loop-running* t)))
            (unless stop-now
+             (%run-loop-start-hooks)
              (unwind-protect (cl-plibuv:uv-run (ensure-uv-loop) 0)
                (bt:with-lock-held (*uv-loop-entry-mutex*)
                  (setf *uv-loop-running* was

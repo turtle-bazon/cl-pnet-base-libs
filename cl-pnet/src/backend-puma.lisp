@@ -1878,19 +1878,21 @@ still queued report their ON-ERROR, then close the handle."
                 (puma-loop-running-p) was
                 (puma-loop-thread) was-thread))
         (unwind-protect
-             (loop
-               (when *puma-signal-mask-dirty*
-                 (%puma-apply-signal-mask))
-               (let ((timeout (puma-next-timeout-ms)))
-                 (declare (type (integer -1) timeout))
-                 (let ((n (cl-puma:puma-poll (puma-for-thread) timeout)))
-                   (declare (ignore n))
-                   (%puma-event-process)
-                   (puma-run-due-timers)
-                   (%puma-run-foreign-queue)
-                   (%puma-run-key-fires)
-                   (when (puma-stop-requested-p)
-                     (return)))))
+             (progn
+               (%run-loop-start-hooks)
+               (loop
+                 (when *puma-signal-mask-dirty*
+                   (%puma-apply-signal-mask))
+                 (let ((timeout (puma-next-timeout-ms)))
+                   (declare (type (integer -1) timeout))
+                   (let ((n (cl-puma:puma-poll (puma-for-thread) timeout)))
+                     (declare (ignore n))
+                     (%puma-event-process)
+                     (puma-run-due-timers)
+                     (%puma-run-foreign-queue)
+                     (%puma-run-key-fires)
+                     (when (puma-stop-requested-p)
+                       (return))))))
           (bt:with-lock-held (*puma-loop-state-lock*)
             (setf (puma-stop-requested-p) nil
                   (puma-loop-running-p) was
