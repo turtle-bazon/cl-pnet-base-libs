@@ -2069,14 +2069,44 @@ otherwise keep the whole body in memory until it is reset."
     (incf (quic-stream-send-offset stream) (length data))
     (quic-cat header data)))
 
+(defun quic-varint-size (n)
+  "Encoded length of N as a QUIC varint, without allocating its bytes."
+  (cond ((< n 64) 1)
+        ((< n 16384) 2)
+        ((< n 1073741824) 4)
+        (t 8)))
+
+(defun quic-stream-frame-size (stream-id offset data-len fin)
+  "Wire size of the STREAM frame QUIC-BUILD-STREAM-FRAME would build."
+  (let ((frame-type (logior #x08 #x04 #x02 (if fin #x01 0))))
+    (+ (quic-varint-size frame-type)
+       (quic-varint-size stream-id)
+       (quic-varint-size offset)
+       (quic-varint-size data-len)
+       data-len)))
+
 (defun quic-send-stream-data (conn stream-id data &key fin (store t))
   "Queue DATA for STREAM-ID with optional FIN. Enforces flow control.
 Atomically pushes STREAM frame and flushes (sends) it under a single
 lock acquisition, preventing the event loop from stealing the frame.
 STORE NIL keeps DATA out of the stream's send buffer (see
-QUIC-BUFFER-STREAM-DATA); the framed copy travels with the sent packet."
-  (let ((stream (or (quic-get-stream conn stream-id)
-                    (quic-create-stream conn stream-id))))
+QUIC-BUFFER-STREAM-DATA); the framed copy travels with the sent packet.
+
+Signals QUIC-FRAME-ERROR for a frame that cannot fit in one packet even with
+the largest congestion window.  Such a frame would sit at the queue head
+forever, since the batching path only takes frames that fit a packet."
+  (let* ((stream (quic-get-stream conn stream-id))
+         (offset (if stream (quic-stream-send-offset stream) 0))
+         (room (- (quic-connection-max-packet-size conn) 40))
+         (frame-size (quic-stream-frame-size stream-id offset (length data) fin)))
+    (when (> frame-size room)
+      (error 'quic-frame-error
+             :reason (format nil "STREAM frame of ~A bytes cannot fit in a ~A-byte packet (max payload ~A)"
+                             frame-size
+                             (quic-connection-max-packet-size conn)
+                             room)))
+    (unless stream
+      (setf stream (quic-create-stream conn stream-id)))
     (unless (quic-claim-send-window conn stream-id (length data))
       (return-from quic-send-stream-data nil))
     (quic-buffer-stream-data stream data fin :store store)
@@ -3321,14 +3351,10 @@ Uses one lock acquisition to prevent races between take and send."
                   (when ordered
                     (setf order (nthcdr (length batch) order))))
                 ;; Send refused (no 1-RTT keys yet, or congestion-blocked):
-                ;; put the frames back at the head. They come back in the order
-                ;; they were taken, and each stream's own frames are still in
-                ;; order within that.
-                (progn
-                  (setf (quic-connection-send-queue conn)
-                        (append (reverse batch)
-                                (quic-connection-send-queue conn)))
-                  (return)))))))))
+                ;; taking a batch does not remove it from the queue, so the
+                ;; frames are still there in their original order.  Putting the
+                ;; batch back again duplicated them on every flush.
+                (return))))))))
 
 (defun quic-stash-blocked-send (conn stream-id data fin)
   "Stash unsent DATA for later resume. Returns NIL (send incomplete)."

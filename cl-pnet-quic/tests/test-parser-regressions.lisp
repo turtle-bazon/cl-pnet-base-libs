@@ -3730,3 +3730,27 @@ end, which is the shape the receive path reads."
                        (cl-pnet-quic::quic-space-loss-detect-time conn :handshake))
                   (eql onertt
                        (cl-pnet-quic::quic-space-loss-detect-time conn :1rtt))))))))
+
+(regression quic-send-stream-data-rejects-a-frame-that-cannot-fit
+  "an oversized STREAM frame was queued instead of rejected"
+  (let ((conn (make-quic-connection :role :client)))
+    (let ((signal
+            (handler-case
+                (progn
+                  (cl-pnet-quic:quic-send-stream-data
+                   conn 0 (make-array 5000 :element-type '(unsigned-byte 8)))
+                  nil)
+              (cl-pnet-quic::quic-frame-error (c) c))))
+      (and signal
+           (search "cannot fit" (princ-to-string signal))
+           (null (cl-pnet-quic::quic-connection-send-queue conn))
+           (null (cl-pnet-quic::quic-get-stream conn 0))))))
+
+(regression quic-flush-send-queue-keeps-refused-frames-once
+  "a refused send duplicated the frames still at the queue head"
+  (let ((conn (make-quic-connection :role :client)))
+    (cl-pnet-quic:quic-send-stream-data
+     conn 0 (make-array 3 :element-type '(unsigned-byte 8) :initial-element 7))
+    (dotimes (i 2)
+      (cl-pnet-quic::quic-flush-send-queue conn))
+    (= 1 (length (cl-pnet-quic::quic-connection-send-queue conn)))))
