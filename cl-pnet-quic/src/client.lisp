@@ -485,8 +485,8 @@ set :confirmed resurrects a connection the peer has torn down."
     ;; addresses in it are still unauthenticated.
     (%quic-maybe-migrate-preferred conn)
     (quic-send-max-data conn (quic-connection-max-data conn))
-    (quic-send-max-streams conn :bidi (quic-connection-max-streams-bidi conn))
-    (quic-send-max-streams conn :uni (quic-connection-max-streams-uni conn))
+    (quic-send-max-streams conn :bidi (quic-connection-local-max-streams-bidi conn))
+    (quic-send-max-streams conn :uni (quic-connection-local-max-streams-uni conn))
     ;; Rejected PSK offer: the server dropped our 0-RTT, retry as 1-RTT.
     (when (and (null (quic-connection-psk-accepted conn))
                (quic-connection-pending-0rtt-retry conn))

@@ -655,7 +655,11 @@ beyond the protocol minimum', and the defaults already are that."
           (or (getf limits :stream-data-uni) 0)
           (quic-connection-peer-max-streams-bidi conn)
           (or (getf limits :max-streams-bidi) 0)
+          (quic-connection-max-streams-bidi conn)
+          (or (getf limits :max-streams-bidi) 0)
           (quic-connection-peer-max-streams-uni conn)
+          (or (getf limits :max-streams-uni) 0)
+          (quic-connection-max-streams-uni conn)
           (or (getf limits :max-streams-uni) 0)
           (quic-connection-remembered-limits conn) limits)))
 
@@ -1345,7 +1349,11 @@ nothing, and the only way to learn more is a MAX_DATA."
         (or (getf tp :initial-max-stream-data-uni) 0)
         (quic-connection-peer-max-streams-bidi conn)
         (or (getf tp :initial-max-streams-bidi) 0)
+        (quic-connection-max-streams-bidi conn)
+        (or (getf tp :initial-max-streams-bidi) 0)
         (quic-connection-peer-max-streams-uni conn)
+        (or (getf tp :initial-max-streams-uni) 0)
+        (quic-connection-max-streams-uni conn)
         (or (getf tp :initial-max-streams-uni) 0)))
 
 (defun quic-apply-peer-timers (conn tp)
@@ -1524,6 +1532,15 @@ nobody will read must not keep the connection window shut."
                             (encode-varint max-streams))))
     (quic-queue-frame conn frame)))
 
+(defun quic-send-streams-blocked (conn stream-type count)
+  "Queue STREAMS_BLOCKED (0x16 bidi, 0x17 uni) reporting that COUNT
+streams of that class are open and the peer's limit stopped another one
+(RFC 9000 section 19.14)."
+  (let ((frame (quic-cat
+                (encode-varint (if (eq stream-type :bidi) #x16 #x17))
+                (encode-varint count))))
+    (quic-queue-frame conn frame)))
+
 ;;; Path MTU Discovery (RFC 9000 sec 14)
 
 (defun quic-pmtud-should-probe-p (conn)
@@ -1662,12 +1679,21 @@ number is required rather than assumed."
 ;;; MAX_STREAMS (RFC 9000 sec 19.11)
 
 (defun quic-process-max-streams (conn data pos stream-type)
-  "Process MAX_STREAMS frame (0x12 or 0x13). Updates peer's stream limit."
+  "Process MAX_STREAMS frame (0x12 or 0x13). Updates peer's stream limit.
+The limit is the cumulative number of streams the peer permits (RFC 9000
+section 4.6); a frame never lowers it.  Both the legacy limit fields and the
+effective send-side peer limits move so flow control and 0-RTT grants agree."
   (multiple-value-bind (max-streams n1) (decode-varint data pos)
     (incf pos n1)
     (if (eq stream-type :bidi)
-        (setf (quic-connection-max-streams-bidi conn) max-streams)
-        (setf (quic-connection-max-streams-uni conn) max-streams))
+        (let ((limit (max (quic-connection-peer-max-streams-bidi conn)
+                          max-streams)))
+          (setf (quic-connection-max-streams-bidi conn) limit
+                (quic-connection-peer-max-streams-bidi conn) limit))
+        (let ((limit (max (quic-connection-peer-max-streams-uni conn)
+                          max-streams)))
+          (setf (quic-connection-max-streams-uni conn) limit
+                (quic-connection-peer-max-streams-uni conn) limit)))
     (values pos (if (eq stream-type :bidi) :max-streams :max-streams-uni))))
 
 ;;; RESET_STREAM (RFC 9000 sec 3.5)

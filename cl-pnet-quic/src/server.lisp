@@ -1213,8 +1213,8 @@ retransmitted Finished messages cannot cause resend storms."
     (quic-server-send-new-connection-ids conn)
     (quic-server-send-session-ticket conn)
     (quic-send-max-data conn (quic-connection-max-data conn))
-    (quic-send-max-streams conn :bidi (quic-connection-max-streams-bidi conn))
-    (quic-send-max-streams conn :uni (quic-connection-max-streams-uni conn))
+    (quic-send-max-streams conn :bidi (quic-connection-local-max-streams-bidi conn))
+    (quic-send-max-streams conn :uni (quic-connection-local-max-streams-uni conn))
     ;; The token has to be one we can validate when it comes back: a NEW_TOKEN
     ;; is how a client proves its address on a later connection so we can skip
     ;; the Retry, and random bytes could never be checked. The construction is

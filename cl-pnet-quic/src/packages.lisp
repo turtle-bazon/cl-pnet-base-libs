@@ -59,6 +59,9 @@
            #:quic-can-send-data #:quic-check-flow-control
            #:quic-consume-stream-data #:quic-discard-stream-data
            #:quic-send-max-data #:quic-send-max-stream-data #:quic-send-max-streams
+           #:quic-send-streams-blocked
+           #:quic-connection-peer-max-streams-bidi
+           #:quic-connection-peer-max-streams-uni
            ;; RESET_STREAM / STOP_SENDING / path / connection ID
            #:quic-send-reset-stream #:quic-send-path-response
            #:quic-process-reset-stream #:quic-process-stop-sending
