@@ -105,7 +105,10 @@
     (sleep 4)
     (check 'reply-after-server-update
            (client-saw client 0 "server-after-update")
-           "the client could not read the server's new keys")))
+           "the client could not read the server's new keys")
+    (check 'client-followed-server-update
+           (not (cl-pnet-quic::quic-connection-send-key-phase client))
+           "the client did not update its send keys in response (RFC 9001 6.2)")))
 
 (defun phase-three (client)
   "A last request, over keys both ends have since rotated."

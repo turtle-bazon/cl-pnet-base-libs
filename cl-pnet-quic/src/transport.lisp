@@ -3071,6 +3071,11 @@ Adopts them on success. Returns (values plain pn kp) or NIL."
                   (quic-connection-recv-app-hp conn) next-hp
                   (quic-connection-recv-app-secret conn) next-secret
                   (quic-connection-recv-key-phase conn) kp)
+            ;; RFC 9001 section 6.2: update our send keys to the peer's key
+            ;; phase before sending the ACK for this packet.  When WE initiated
+            ;; the update, our send phase already equals KP and nothing is due.
+            (unless (eq (not (null (quic-connection-send-key-phase conn))) kp)
+              (quic-send-key-update conn))
             (quic-log :info "KEY-UPDATE adopted from peer, key_phase=~A" kp)
             (values plain real-pn kp)))))))
 
