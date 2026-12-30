@@ -3169,3 +3169,47 @@ and calls back on the loop's thread."
         (%fd-close r) (%fd-close w))
       (is (equal "late" got))
       (is (eq loop-thread on)))))
+
+(test per-thread-loops-run-their-tasks-and-stop-independently
+  "Each per-thread loop takes its own tasks and its own stop.
+
+On libuv every loop shared one set of run state, so only the first loop had a
+wakeup handle and one loop's exit cleared the others' claims: CALL-ON-LOOP
+answered T for tasks that never ran, and a stopped loop blocked for good."
+  (let ((saved cl-pnet::*per-thread-loops-p*)
+        (threads nil))
+    (flet ((wait-for (predicate)
+             (loop repeat 300
+                   until (funcall predicate)
+                   do (sleep 0.01))
+             (funcall predicate)))
+      (setf cl-pnet::*per-thread-loops-p* t)
+      (unwind-protect
+           (dotimes (round 5)
+             (setf threads (loop repeat 2
+                                 collect (bt:make-thread #'cl-pnet:event-loop-run
+                                                         :name "per-thread-loop")))
+             (dolist (thread threads)
+               (let ((ran-on nil))
+                 (is (wait-for (lambda ()
+                                 (cl-pnet:call-on-loop
+                                  (lambda () (setf ran-on (bt:current-thread)))
+                                  :loop thread)))
+                     "round ~D: a loop never took a task" round)
+                 (is (wait-for (lambda () ran-on))
+                     "round ~D: an accepted task never ran" round)
+                 (is (eq thread ran-on)
+                     "round ~D: a task ran on another loop" round)))
+             ;; One loop's stop must leave the other running.
+             (destructuring-bind (first second) threads
+               (cl-pnet:call-on-loop #'cl-pnet:event-loop-stop :loop first)
+               (is (wait-for (lambda () (not (bt:thread-alive-p first))))
+                   "round ~D: the first loop did not stop" round)
+               (let ((ran nil))
+                 (cl-pnet:call-on-loop (lambda () (setf ran t)) :loop second)
+                 (is (wait-for (lambda () ran))
+                     "round ~D: the second loop died with the first" round))
+               (cl-pnet:call-on-loop #'cl-pnet:event-loop-stop :loop second)
+               (is (wait-for (lambda () (not (bt:thread-alive-p second))))
+                   "round ~D: the second loop did not stop" round)))
+        (setf cl-pnet::*per-thread-loops-p* saved)))))

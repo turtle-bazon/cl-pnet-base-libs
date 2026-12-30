@@ -403,10 +403,12 @@ is left to run that loop. While the pump is missing the entry may still be
 underway (the run entry creates the handles before marking itself running),
 so the wait also ends early when no entry can be coming - nothing is
 starting and no owner thread is alive."
-  (loop repeat tries
-        while (and (null (uv-owner-pump owner))
-                   (or *uv-loop-starting* (uv-loop-owner-alive-p)))
-        do (sleep 0.001))
+  (let ((key (uv-loop-key owner)))
+    (loop repeat tries
+          while (and key
+                     (null (uv-owner-pump owner))
+                     (or (uv-loop-starting-p key) (uv-loop-owner-alive-p key)))
+          do (sleep 0.001)))
   (uv-owner-pump owner))
 
 (defvar *uv-closing-handles* (cl-cht:make-cht :test 'eql :mode :sharded)
@@ -464,7 +466,7 @@ into unmapped or reused memory, and the loop entry - which reuses whatever
 it finds - would wake, stop and keep alive through garbage. NILing them
 here makes the next entry recreate everything fresh; the ensure-* routines
 already treat NIL as missing. No loop may be running at save time."
-    (setf *uv-stop-async* nil)
+    (forget-uv-stop-asyncs)
     (cht-clrhash *uv-close-pumps*)
     (cht-clrhash *uv-close-keepalives*)
     (cht-clrhash *uv-close-keepalive-refds*)
@@ -508,8 +510,13 @@ start-then-stop-then-join into a hang when the stop cannot reach it.")
   "Get the event loop for the current thread."
   (cht-gethash (bt:current-thread) *uv-loops*))
 
+(defvar *uv-loop-keys* (cl-cht:make-cht :test 'eql :mode :sharded)
+  "Loop address -> the thread it was made for, the reverse of *UV-LOOPS*.")
+
 (defun (setf uv-loop-for-thread) (loop)
   "Set the event loop for the current thread."
+  (setf (cht-gethash (cffi:pointer-address loop) *uv-loop-keys*)
+        (bt:current-thread))
   (setf (cht-gethash (bt:current-thread) *uv-loops*) loop))
 
 (defun ensure-uv-loop ()
@@ -554,6 +561,52 @@ running.
 
 Set by event-loop-run/libuv and cleared by unwind-protect, so a loop that exits
 through an error is not left claiming to run.")
+
+;;; ---- per-loop run state ----
+;;;
+;;; Who runs a loop, whether it is running or being entered, its wakeup handle
+;;; and its outstanding stop all belong to one loop. The plain variables are the
+;;; shared loop's; per-thread mode keeps them in tables keyed by thread, like the
+;;; libev backend. When every loop shared the variables, only the first loop had
+;;; a wakeup handle, and one loop's exit cleared the claims of the others: stops
+;;; went to the wrong loop and accepted tasks never ran.
+
+(defun uv-current-key ()
+  "The key this thread's loop state lives under."
+  (if *per-thread-loops-p* (bt:current-thread) :shared))
+
+(defun uv-loop-key (loop-addr)
+  "The key of the loop at LOOP-ADDR, or NIL for a loop no thread made."
+  (if *per-thread-loops-p*
+      (cht-gethash loop-addr *uv-loop-keys*)
+      :shared))
+
+(defmacro define-uv-loop-state (accessor variable table documentation)
+  "Define ACCESSOR, a setf-able per-loop value taking an optional loop key.
+VARIABLE holds the shared loop's value, TABLE the per-thread ones."
+  `(progn
+     (defvar ,table (cl-cht:make-cht :test 'eq :mode :sharded) ,documentation)
+     (defun ,accessor (&optional (key (uv-current-key)))
+       ,documentation
+       (if *per-thread-loops-p* (cht-gethash key ,table) ,variable))
+     (defun (setf ,accessor) (value &optional (key (uv-current-key)))
+       (cond ((not *per-thread-loops-p*) (setf ,variable value))
+             (value (setf (cht-gethash key ,table) value))
+             (t (cht-remhash key ,table)))
+       value)))
+
+(define-uv-loop-state uv-loop-thread *uv-loop-thread* *uv-loop-thread-table*
+  "The thread inside or entering a loop's run; see *UV-LOOP-THREAD*.")
+(define-uv-loop-state uv-loop-starting-p *uv-loop-starting* *uv-loop-starting-table*
+  "Whether a loop's entry is claimed and not left; see *UV-LOOP-STARTING*.")
+(define-uv-loop-state uv-loop-running-p *uv-loop-running* *uv-loop-running-table*
+  "Whether a loop is inside uv_run; see *UV-LOOP-RUNNING*.")
+
+(defun uv-owned-loop-keys ()
+  "Keys of the loops some thread is running or entering, as a snapshot."
+  (if *per-thread-loops-p*
+      (cl-cht:cht-keys *uv-loop-thread-table*)
+      (and *uv-loop-thread* (list :shared))))
 
 ;;; ---- loop-owned fd registry ----
 ;;;
@@ -710,7 +763,7 @@ drain-close-callbacks."
 
 (defun on-uv-loop-thread-p ()
   "Whether this thread is the one event-loop-run is running on."
-  (eq *uv-loop-thread* (bt:current-thread)))
+  (eq (uv-loop-thread) (bt:current-thread)))
 
 (defun uv-drain-nowait (max-iterations)
   "Run the default loop without blocking until pending closes are delivered.
@@ -778,15 +831,20 @@ window is the one that kills: the flag is still NIL there, a foreign thread
 reading it concludes the loop is free and runs uv_run itself, and two threads
 inside uv_run on one default loop corrupt each other's poll state. That is the
 sig11 with no Lisp backtrace. Every decision to run the loop oneself, or to
-defer a C call to the pump, asks this."
-  (and *uv-loop-thread*
-       (not (eq *uv-loop-thread* (bt:current-thread)))))
+defer a C call to the pump, asks this.
+
+In per-thread mode a thread inside its own loop is never foreign to it; a thread
+with no loop running is, while any other thread runs one."
+  (if *per-thread-loops-p*
+      (and (null (uv-loop-thread)) (uv-owned-loop-keys) t)
+      (and *uv-loop-thread*
+           (not (eq *uv-loop-thread* (bt:current-thread))))))
 
 (defun uv-loop-free-p ()
   "No thread owns the loop: nothing is running it and nothing is entering it.
 The only state in which this thread may run uv_run itself from a close path -
 see %deliver-closes-if-idle for why that is ever right."
-  (and (null *uv-loop-running*) (null *uv-loop-thread*)))
+  (and (not (uv-loop-running-p)) (null (uv-owned-loop-keys))))
 
 ;;; ---- fast bulk copy ----
 
@@ -1177,21 +1235,31 @@ is not something to call from wherever a wakeup happens to be needed.")
 (defvar *uv-stop-requested* nil
   "Whether the wake now outstanding is a stop rather than a change of watchers.")
 
+(define-uv-loop-state uv-stop-async *uv-stop-async* *uv-stop-async-table*
+  "A loop's wakeup handle, bound to that loop; see *UV-STOP-ASYNC*.")
+(define-uv-loop-state uv-stop-requested-p *uv-stop-requested* *uv-stop-requested-table*
+  "Whether a loop's outstanding wake is a stop; see *UV-STOP-REQUESTED*.")
+
+(defun forget-uv-stop-asyncs ()
+  "Drop every loop's wakeup handle, for a core save."
+  (setf *uv-stop-async* nil)
+  (cht-clrhash *uv-stop-async-table*))
+
 (cffi:defcallback uv-stop-async-cb :void ((handle :pointer))
   (declare (ignore handle))
-  (when *uv-stop-requested*
-    (setf *uv-stop-requested* nil)
+  (when (uv-stop-requested-p)
+    (setf (uv-stop-requested-p) nil)
     (cl-plibuv:uv-stop (ensure-uv-loop))))
 
-(defun uv-loop-owner-alive-p ()
-  "Whether the thread that owns the loop is still running.
+(defun uv-loop-owner-alive-p (&optional (key (uv-current-key)))
+  "Whether the thread that owns KEY's loop is still running.
 
 Ownership outlives its thread when the entry dies before clearing it, and
 a wait that only watches the pointer parks behind a corpse: 2.5 seconds
 of nothing, measured, then a dud handle. Every bounded wait here also
 watches this, and gives up the moment there is nobody left to answer."
-  (and *uv-loop-thread*
-       (bt:thread-alive-p *uv-loop-thread*)))
+  (let ((thread (and key (uv-loop-thread key))))
+    (and thread (bt:thread-alive-p thread))))
 
 (defun ensure-stop-async ()
   "The wakeup handle, creating it on first use.
@@ -1204,12 +1272,12 @@ the run, one registering its first handles - which is undefined behaviour and
 aborts the process far from the cause. Foreign paths below must send only if the
 handle already exists; a change made before it exists is picked up when the loop
 starts."
-  (or *uv-stop-async*
+  (or (uv-stop-async)
       (let ((async (cffi:foreign-alloc :char :count (cl-plibuv:pnet-uv-async-size))))
         (cl-plibuv:uv-async-init (ensure-uv-loop) async
                                  (cffi:callback uv-stop-async-cb))
         (cl-plibuv:uv-ref async)
-        (setf *uv-stop-async* async))))
+        (setf (uv-stop-async) async))))
 
 (defun issue-uv-connect (req client sockaddr req-int conn)
   "Call uv_tcp_connect; route a sync failure home.
@@ -1343,7 +1411,8 @@ used to cost."
     (await-owner-pump target)
     ;; Provably dead: no pump will ever fire for this entry. Queue nothing,
     ;; wait for nothing.
-    (unless (and (uv-owner-pump target) (uv-loop-owner-alive-p))
+    (unless (and (uv-owner-pump target)
+               (uv-loop-owner-alive-p (uv-loop-key target)))
       (return-from pump-create-sync nil))
     (let ((cell (list :pending nil))
           (live (list t)))
@@ -1384,7 +1453,8 @@ socket's owning loop explicitly.
 T when queued, NIL when there is no pump to send on - no loop entered yet,
 or no thread left to run it."
   (await-owner-pump target)
-  (unless (and (uv-owner-pump target) (uv-loop-owner-alive-p))
+  (unless (and (uv-owner-pump target)
+               (uv-loop-owner-alive-p (uv-loop-key target)))
     (return-from pump-queue-fire nil))
   ;; NIL in the live slot: no waiter stands behind a fire, so nothing can
   ;; ever abandon it and the pump dispatches it unconditionally. That slot
@@ -1519,9 +1589,16 @@ cannot be relied on; uv_async_send from anywhere is what the primitive is for,
 and starting or unreffing it from wherever is what is no longer done. So this
 sends only if the handle already exists: creating it here, from whatever thread
 happened to register first, is the race that aborted the process. A registration
-made before the handle exists is picked up when the loop starts."
-  (when (and *uv-loop-running* *uv-stop-async*)
-    (cl-plibuv:uv-async-send *uv-stop-async*)))
+made before the handle exists is picked up when the loop starts.
+
+In per-thread mode this wakes the caller's own running loop, or every running
+loop when the caller runs none."
+  (dolist (key (if (or (not *per-thread-loops-p*) (uv-loop-running-p))
+                   (list (uv-current-key))
+                   (uv-owned-loop-keys)))
+    (let ((async (uv-stop-async key)))
+      (when (and async (uv-loop-running-p key))
+        (cl-plibuv:uv-async-send async)))))
 
 (defun %started (started)
   "The value of a handle-start call, after waking a running loop."
@@ -1581,15 +1658,15 @@ made before the handle exists is picked up when the loop starts."
   ;; from another thread that races the loop leaving uv_run can re-arm
   ;; *uv-stop-requested* after the loop has cleared it: the next run then
   ;; consumes that stale flag and returns before dispatching anything.
-  (let ((was *uv-loop-running*)
-        (was-thread *uv-loop-thread*)
+  (let ((was (uv-loop-running-p))
+        (was-thread (uv-loop-thread))
         (stop-now nil))
     (bt:with-lock-held (*uv-loop-entry-mutex*)
       (when (and (not *per-thread-loops-p*)
-                 (or *uv-loop-running* *uv-loop-thread* *uv-loop-starting*))
+                 (or (uv-loop-running-p) (uv-loop-thread) (uv-loop-starting-p)))
         (error "CL-PNET:EVENT-LOOP-RUN entered while the event loop is already running on another thread. The loop is singular per process: serve every listener from the single run instead of starting another."))
-      (setf *uv-loop-thread* (bt:current-thread)
-            *uv-loop-starting* t))
+      (setf (uv-loop-thread) (bt:current-thread)
+            (uv-loop-starting-p) t))
     (unwind-protect
          (progn
            (ensure-stop-async)
@@ -1600,32 +1677,33 @@ made before the handle exists is picked up when the loop starts."
            ;; and is honored by the check below. The check and the transition
            ;; to running are atomic with respect to stop's arming.
            (bt:with-lock-held (*uv-loop-entry-mutex*)
-             (if *uv-stop-requested*
-                 (setf *uv-stop-requested* nil
+             (if (uv-stop-requested-p)
+                 (setf (uv-stop-requested-p) nil
                        stop-now t)
-                 (setf *uv-loop-running* t)))
+                 (setf (uv-loop-running-p) t)))
            (unless stop-now
              (%run-loop-start-hooks)
              (unwind-protect (cl-plibuv:uv-run (ensure-uv-loop) 0)
                (bt:with-lock-held (*uv-loop-entry-mutex*)
-                 (setf *uv-loop-running* was
-                       *uv-stop-requested* nil)))))
+                 (setf (uv-loop-running-p) was
+                       (uv-stop-requested-p) nil)))))
       ;; Clear every claim on the way out, including when a handle init
       ;; signals or an early stop consumes the request: otherwise the next run
       ;; finds the loop owned by a thread that no longer exists. Clearing the
       ;; stop flag under the lock prevents a concurrent stop from re-arming it
       ;; after this loop has gone.
       (bt:with-lock-held (*uv-loop-entry-mutex*)
-        (setf *uv-loop-running* was
-              *uv-loop-thread* was-thread
-              *uv-stop-requested* nil
-              *uv-loop-starting* nil)))))
+        (setf (uv-loop-running-p) was
+              (uv-loop-thread) was-thread
+              (uv-stop-requested-p) nil
+              (uv-loop-starting-p) nil)))))
 
 (defun event-loop-run-once/libuv ()
   "Run the event loop once (non-blocking)."
   (cl-plibuv:uv-run (ensure-uv-loop) 2))  ; UV_RUN_NOWAIT = 2
 
-(defun event-loop-stop/libuv ()
+(defun %uv-stop-loop (key)
+  "Ask KEY's loop to stop."
   ;; Three cases, mirroring the libev backend. A stop that cannot reach any loop
   ;; must not change what the next run does - a caller that stops in a cleanup
   ;; path before starting gets a loop that binds and dispatches, which
@@ -1640,16 +1718,16 @@ made before the handle exists is picked up when the loop starts."
     ;; it must not run when no loop is - it would arm the next run to return at
     ;; once, and a server that binds and never dispatches reads like a watcher
     ;; bug and is not one.
-    (*uv-loop-running*
+    ((uv-loop-running-p key)
      ;; Only the loop's own thread may call UV-STOP: uv_stop sets a persistent
      ;; flag in the C loop, and a foreign call that lands just after uv_run has
      ;; returned leaves that flag armed for the NEXT run, which then returns
      ;; without dispatching anything. A foreign caller asks through the async
      ;; wakeup; uv-stop-async-cb calls uv_stop on the loop's thread.
-     (let ((on-loop (on-uv-loop-thread-p))
+     (let ((on-loop (eq (uv-loop-thread key) (bt:current-thread)))
            (armed (bt:with-lock-held (*uv-loop-entry-mutex*)
-                    (when *uv-loop-running*
-                      (setf *uv-stop-requested* t)
+                    (when (uv-loop-running-p key)
+                      (setf (uv-stop-requested-p key) t)
                       t))))
        (when armed
          (if on-loop
@@ -1660,28 +1738,36 @@ made before the handle exists is picked up when the loop starts."
                ;; so a running loop implies it exists. Creating it here instead
                ;; would init from a foreign thread potentially concurrent with
                ;; the entry doing the same.
-               (when *uv-stop-async*
-                 (cl-plibuv:uv-async-send *uv-stop-async*))
+               (when (uv-stop-async key)
+                 (cl-plibuv:uv-async-send (uv-stop-async key)))
                ;; Send until the loop exits: one send is a hint, not a
                ;; delivery. Re-arm the request under the lock the loop uses to
                ;; clear its state, so a stop can never be armed behind an
                ;; already-exited loop.
                (loop repeat 200
                      while (bt:with-lock-held (*uv-loop-entry-mutex*)
-                             (when (and *uv-loop-running* *uv-stop-async*)
-                               (setf *uv-stop-requested* t)
+                             (when (and (uv-loop-running-p key) (uv-stop-async key))
+                               (setf (uv-stop-requested-p key) t)
                                t))
-                     do (cl-plibuv:uv-async-send *uv-stop-async*)
+                     do (cl-plibuv:uv-async-send (uv-stop-async key))
                         (sleep 0.01)))))))
     ;; Starting: arm the entry check, and attempt the send the same way. The
     ;; entry checks the flag under the same lock, so a stop landing in between
     ;; is still delivered; one landing before is seen by the check.
-    (*uv-loop-thread*
+    ((uv-loop-thread key)
      (bt:with-lock-held (*uv-loop-entry-mutex*)
-       (when *uv-loop-thread*
-         (setf *uv-stop-requested* t)))
-     (when *uv-stop-async*
-       (cl-plibuv:uv-async-send *uv-stop-async*)))))
+       (when (uv-loop-thread key)
+         (setf (uv-stop-requested-p key) t)))
+     (when (uv-stop-async key)
+       (cl-plibuv:uv-async-send (uv-stop-async key))))))
+
+(defun event-loop-stop/libuv ()
+  "Stop this thread's loop. In per-thread mode a caller that runs none asks every
+running loop to stop, as on libev: it is the application shutting down."
+  (if (or (not *per-thread-loops-p*) (uv-loop-thread))
+      (%uv-stop-loop (uv-current-key))
+      (mapc #'%uv-stop-loop (uv-owned-loop-keys)))
+  nil)
 
 ;;; ---- TCP listen ----
 
@@ -3104,9 +3190,10 @@ runs. Same contract as the timer twin: handle, or NIL when nothing answers."
   (let ((loop (if (eq key :shared)
                   (cl-plibuv:uv-loop-default)
                   (cht-gethash key *uv-loops*))))
+    ;; The pump's answer, not T: a caller told "queued" for a dropped task
+    ;; never retries it.
     (and loop
-         (pump-queue-fire thunk (cffi:pointer-address loop))
-         t)))
+         (pump-queue-fire thunk (cffi:pointer-address loop)))))
 
 (cffi:defcallback uv-poll-cb :void ((handle :pointer) (status :int) (events :int))
   (let ((cb (cht-gethash (cffi:pointer-address handle) *uv-callbacks*)))
