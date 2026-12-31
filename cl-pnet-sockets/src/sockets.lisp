@@ -1161,9 +1161,12 @@ while the socket file is created, so its mode is #o777 less MASK."
   (cmsg-type :int))
 
 (defun %cmsg-align (size)
-  "SIZE rounded up to the alignment a cmsghdr field needs."
-  (let ((align #+linux (cffi:foreign-type-size :pointer)
-               #-linux 4))
+  "SIZE rounded up to the alignment a cmsghdr field needs.
+
+Linux aligns cmsg by size_t and FreeBSD by register_t, so the pointer size
+is the alignment there; Darwin's __DARWIN_ALIGN32 is 4 even on 64-bit."
+  (let ((align #+darwin 4
+               #-darwin (cffi:foreign-type-size :pointer)))
     (logand (+ size (1- align)) (lognot (1- align)))))
 
 (defun %cmsg-space (payload)
@@ -1231,7 +1234,9 @@ caller keeps ownership: the kernel duplicates the descriptor into the peer."
       (setf (cffi:mem-ref byte :unsigned-char) 0)
       (dotimes (i space)
         (setf (cffi:mem-aref control :unsigned-char i) 0))
-      (setf (%cmsg-length control) space
+      ;; CMSG_LEN(payload): the header plus the payload, not the padded
+      ;; CMSG_SPACE, or the kernel counts the padding as extra descriptors.
+      (setf (%cmsg-length control) (+ header (cffi:foreign-type-size :int))
             (cffi:foreign-slot-value control '(:struct cmsghdr) 'cmsg-level)
             +sol-socket+
             (cffi:foreign-slot-value control '(:struct cmsghdr) 'cmsg-type)
