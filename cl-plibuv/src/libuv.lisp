@@ -209,6 +209,16 @@
   (handle :pointer)
   (fd :int))
 
+;; uv_os_sock_t is an int fd on Unix and a SOCKET handle on Windows, where
+;; uv_poll_init would take a C-runtime fd and reject it.
+#+(or win32 windows) (cffi:defctype uv-os-sock-t :unsigned-long-long)
+#-(or win32 windows) (cffi:defctype uv-os-sock-t :int)
+
+(defcfun ("uv_poll_init_socket" uv-poll-init-socket) :int
+  (loop :pointer)
+  (handle :pointer)
+  (socket uv-os-sock-t))
+
 (defcfun ("uv_poll_start" uv-poll-start) :int
   (handle :pointer)
   (events :int)

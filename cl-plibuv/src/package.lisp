@@ -29,7 +29,7 @@
            #:uv-signal-init
            #:uv-signal-start
            #:uv-signal-stop
-           #:uv-poll-init
+           #:uv-poll-init #:uv-poll-init-socket
            #:uv-poll-start
            #:uv-poll-stop
            #:+uv-readable+

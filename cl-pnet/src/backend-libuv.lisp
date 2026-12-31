@@ -3222,6 +3222,14 @@ reader, which finds the error or the end, or to the writer without a reader."
   (request-uv-close h (cffi:pointer-address h))
   (%deliver-closes-if-idle))
 
+(defun %uv-poll-init (loop h fd)
+  "Join the poll handle H to LOOP for FD.
+
+On Windows FD is a Winsock SOCKET handle, which only uv_poll_init_socket
+takes; uv_poll_init treats its argument as a C-runtime fd and refuses it."
+  #+(or win32 windows) (cl-plibuv:uv-poll-init-socket loop h fd)
+  #-(or win32 windows) (cl-plibuv:uv-poll-init loop h fd))
+
 (defun %fd-watch-arm/libuv (w)
   "Create and start W's uv_poll. On the loop's thread, or with no loop running:
 uv_poll_init joins the loop's handle queue."
@@ -3229,7 +3237,7 @@ uv_poll_init joins the loop's handle queue."
     (let ((events (logior (if (fd-watcher-on-readable w) cl-plibuv:+uv-readable+ 0)
                           (if (fd-watcher-on-writable w) cl-plibuv:+uv-writable+ 0)))
           (h (cffi:foreign-alloc :char :count (cl-plibuv:pnet-uv-poll-size))))
-      (let ((rc (cl-plibuv:uv-poll-init (ensure-uv-loop) h (fd-watcher-fd w))))
+      (let ((rc (%uv-poll-init (ensure-uv-loop) h (fd-watcher-fd w))))
         (unless (zerop rc)
           (cffi:foreign-free h)
           (setf (fd-watcher-active w) nil)
