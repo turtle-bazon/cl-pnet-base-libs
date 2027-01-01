@@ -146,6 +146,18 @@ for sending to a specific remote host. Returns a CONNECTION, or NIL on failure."
   (let ((handle (udp-client address port)))
     (when handle (%make-connection :backend *backend* :handle handle))))
 
+(defun set-udp-receive-buffer (socket size)
+  "Ask the kernel for a SIZE-octet receive buffer on UDP SOCKET.
+Returns T when the kernel took the option.  The kernel caps the request at
+net.core.rmem_max, so a larger SIZE is not an error and the read-back may
+be twice SIZE - Linux counts the option's own bookkeeping.  A socket whose
+reads come in bursts (a QUIC peer, a DNS server under load) drops
+datagrams silently while the default 208 KiB buffer is full."
+  (let ((fd (connection-fileno socket)))
+    (and fd
+         (cl-pnet-sockets:set-socket-recv-buffer fd size)
+         t)))
+
 (defun recv-data (socket callback &key (peer-info :fresh) batch batch-size buffer-size)
   "Register CALLBACK as (lambda (data address)) for datagrams on SOCKET.
 PEER-INFO selects what ADDRESS is:

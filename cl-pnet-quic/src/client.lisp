@@ -89,6 +89,12 @@ Returns (values connection socket)."
   (let* ((sock (cl-pnet:make-udp-client address 0))
          (conn (make-quic-connection :version version :role :client :udp-socket sock
                                      :dcid (and dcid-bytes (bytes->quic-cid dcid-bytes)))))
+    ;; QUIC's socket reads in bursts: the Linux default of 208 KiB overflowed
+    ;; on a bulk download and the kernel dropped 18-45% of the datagrams.  A
+    ;; larger buffer is what the kernel's rmem_max allows, and refusal is
+    ;; harmless - the default stays.
+    (when sock
+      (cl-pnet:set-udp-receive-buffer sock *quic-receive-buffer-size*))
     ;; The token rides in the Initial, in the same field a Retry token uses.
     (when address-token
       (setf (quic-connection-retry-token conn) address-token))

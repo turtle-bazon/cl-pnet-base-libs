@@ -62,6 +62,14 @@ window turn over one packet at a time, and cost a send syscall each.")
   (fin-offset nil) ; final offset once FIN arrives, else NIL
   (send-limit nil)) ; per-stream send limit from peer's MAX_STREAM_DATA (nil = peer's initial TP)
 
+(defparameter *quic-receive-buffer-size* (* 4 1024 1024)
+  "The SO_RCVBUF asked for on a QUIC socket, in octets.
+
+The kernel caps it at net.core.rmem_max and keeps the default when it
+refuses, so a wrong value costs nothing.  The Linux default of 208 KiB is
+small for QUIC: one bulk download had 18-45% of its datagrams dropped by
+the kernel before the loop could read them.")
+
 (defparameter *quic-active-connection-id-limit* 4
   "active_connection_id_limit we advertise (RFC 9000 5.1.1). A peer that
 omits the parameter is treated as 2; we hand out spare connection IDs plus

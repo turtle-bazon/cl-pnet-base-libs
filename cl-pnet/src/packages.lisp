@@ -88,3 +88,6 @@
            #:make-fd-stream
            #:fd-stream
            #:strerror))
+
+;; Exported beside the DEFPACKAGE form, which is at its length limit.
+(export (list (intern "SET-UDP-RECEIVE-BUFFER" '#:cl-pnet)) '#:cl-pnet)

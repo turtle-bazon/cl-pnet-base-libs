@@ -262,19 +262,27 @@ without restarting the socket, and one UDP port can serve several names."
     ;; which is what crashed every worker but the first on an H3 listener.
     (unless sock
       (return-from quic-server-start (values nil nil)))
-    (bt:with-lock-held (*quic-server-registry-lock*)
-      (push sock *quic-server-sockets*)
-      (setf (gethash sock *quic-socket-protocols*) protocols)
-      (when certificate-provider
-        (setf (gethash sock *quic-socket-cert-providers*) certificate-provider))
-      (setf *quic-server-socket* sock))
-    (cl-pnet:recv-data sock
-                       (lambda (group)
-                         (quic-server-handle-burst sock group))
-                       :batch t)
-    (bt:with-lock-held (*quic-server-registry-lock*)
-      (quic-ensure-maintenance-timer))
+    (%quic-server-attach-socket sock protocols certificate-provider)
     (values sock (cl-pnet:socket-bound-port sock))))
+
+(defun %quic-server-attach-socket (sock protocols certificate-provider)
+  "Widen SOCK's receive buffer, register it and start its receive handler."
+  ;; Bursts of Initials and of 1-RTT datagrams fill the default 208 KiB
+  ;; buffer; the kernel drops what does not fit, and a dropped Initial
+  ;; costs a whole round trip. Refusal just leaves the default.
+  (cl-pnet:set-udp-receive-buffer sock *quic-receive-buffer-size*)
+  (bt:with-lock-held (*quic-server-registry-lock*)
+    (push sock *quic-server-sockets*)
+    (setf (gethash sock *quic-socket-protocols*) protocols)
+    (when certificate-provider
+      (setf (gethash sock *quic-socket-cert-providers*) certificate-provider))
+    (setf *quic-server-socket* sock))
+  (cl-pnet:recv-data sock
+                     (lambda (group)
+                       (quic-server-handle-burst sock group))
+                     :batch t)
+  (bt:with-lock-held (*quic-server-registry-lock*)
+    (quic-ensure-maintenance-timer)))
 
 (defun quic-server-bound-port (&optional sock)
   "The UDP port QUIC server SOCK is bound to, or NIL when it is gone. With
