@@ -7,6 +7,7 @@
            #:ev-io-stop
            #:ev-io-set
            #:ev-io-size
+           #:ev-now-update
            #:ev-timer-init
            #:ev-timer-start
            #:ev-timer-stop

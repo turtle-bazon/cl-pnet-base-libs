@@ -1518,6 +1518,42 @@ takes effect while the loop has nothing else to do."
       (bt:join-thread loop-thread)
       (cl-pnet:timer-stop keepalive))))
 
+(test a-timer-armed-after-an-off-loop-pause-keeps-its-full-timeout
+  "A timer armed after a pause longer than its timeout waits out the timeout.
+
+libev and libuv both count a timer's first expiry from the loop's cached
+clock (mn_now / loop->time), which ev_run and uv_run refresh on entry and at
+the end of each turn but not in between. A pause outside the loop - an
+external ssh-keygen that takes ten seconds, say - therefore leaves the cache
+older than the new timer's deadline, and the timer is born expired: the next
+run's timers_reify sees deadline < now and fires it before its time.
+
+The reproduction was the FreeBSD loopback test: an 11s ssh-keygen pause made
+the 10s loopback timeout fire at 0.000s and fail the session as TIMED-OUT
+instead of waiting. The pause here is one second and the timer half a
+second: long enough to expire a stale timer at once, short enough to run on
+every change. The puma backend keeps absolute deadlines from
+get-internal-real-time and cannot fail this."
+  (let ((warmed nil))
+    (cl-pnet:timer-start 0.02 0 (lambda ()
+                                  (setf warmed t)
+                                  (cl-pnet:event-loop-stop)))
+    (cl-pnet:event-loop-run)
+    (is (eq warmed t) "the loop did not run"))
+  (sleep 1.0)
+  (let ((armed (get-internal-real-time))
+        (fired nil))
+    (cl-pnet:timer-start 0.5 0 (lambda ()
+                                 (setf fired (get-internal-real-time))
+                                 (cl-pnet:event-loop-stop)))
+    (cl-pnet:event-loop-run)
+    (is (not (null fired)) "the loop returned before the timer fired")
+    (let ((elapsed (/ (- (or fired (get-internal-real-time)) armed)
+                      internal-time-units-per-second)))
+      (is (<= 0.4 elapsed)
+          (format nil "a 0.5s timer armed after a 1s pause fired after ~,3Fs; the loop clock was stale"
+                  elapsed)))))
+
 (test first-registrations-from-another-thread
   "The loop's first registrations may come from another thread.
 

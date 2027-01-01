@@ -906,8 +906,13 @@ remembering is not a thing to rely on."
 
 (defun %start-timer (watcher)
   "Start a timer watcher, waking a running loop so that its new deadline, which
-may be the earliest one it has, is seen."
-  (cl-plibev:ev-timer-start (ensure-ev-loop) watcher)
+may be the earliest one it has, is seen. The loop clock is refreshed first:
+ev_timer_start counts TIMEOUT from the cached mn_now, which ev_run only
+updates on entry, so a timer armed after a long off-loop pause (an external
+ssh-keygen, say) would otherwise be born already expired."
+  (let ((loop (ensure-ev-loop)))
+    (cl-plibev:ev-now-update loop)
+    (cl-plibev:ev-timer-start loop watcher))
   (wake-loop))
 
 (defun %start-signal (watcher)

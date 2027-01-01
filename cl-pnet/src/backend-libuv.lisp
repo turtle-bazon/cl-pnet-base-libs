@@ -3113,12 +3113,18 @@ runs. No failure mode today beyond allocation itself, but the contract is
 handle-or-NIL like every creation here, so a dead loop answers the same way
 a refused bind does."
   (let ((timer (cffi:foreign-alloc :char :count (cl-plibuv:pnet-uv-timer-size))))
-    (cl-plibuv:uv-timer-init (ensure-uv-loop) timer)
-    (setf (cht-gethash (cffi:pointer-address timer) *uv-callbacks*) callback)
-    (uv-record-owner timer)
-    (cl-plibuv:uv-timer-start timer (cffi:callback uv-timer-cb)
-                               (truncate (* timeout 1000))
-                               (truncate (* repeat 1000)))
+    (let ((loop (ensure-uv-loop)))
+      ;; uv_timer_start counts TIMEOUT from loop->time, which uv_run only
+      ;; refreshes on entry and each turn. After a long off-loop pause (an
+      ;; external ssh-keygen, say) the cached time is stale and the timer
+      ;; would be born already expired, so refresh it first.
+      (cl-plibuv:uv-update-time loop)
+      (cl-plibuv:uv-timer-init loop timer)
+      (setf (cht-gethash (cffi:pointer-address timer) *uv-callbacks*) callback)
+      (uv-record-owner timer)
+      (cl-plibuv:uv-timer-start timer (cffi:callback uv-timer-cb)
+                                 (truncate (* timeout 1000))
+                                 (truncate (* repeat 1000))))
     (%started timer)
     timer))
 

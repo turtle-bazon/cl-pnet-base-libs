@@ -136,6 +136,12 @@
 (defun ev-io-stop (loop w)
   (cffi:foreign-funcall "ev_io_stop" :pointer loop :pointer w :void))
 
+;; ev_timer_start adds libev's cached loop time (mn_now), which ev_run only
+;; refreshes on entry and at the top of each iteration. After a long off-loop
+;; pause a timer would be born already expired, so refresh the clock first.
+(defun ev-now-update (loop)
+  (cffi:foreign-funcall "ev_now_update" :pointer loop :void))
+
 (defun ev-timer-start (loop w)
   (cffi:foreign-funcall "ev_timer_start" :pointer loop :pointer w :void))
 

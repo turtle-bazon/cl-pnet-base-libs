@@ -173,6 +173,12 @@
   (namelen :pointer))
 
 ;;; Timer functions
+;; uv_timer_start counts TIMEOUT from the loop's cached time (loop->time),
+;; which uv_run only refreshes on entry and each turn. Refresh it after a long
+;; off-loop pause so a fresh timer is not born already expired.
+(defcfun ("uv_update_time" uv-update-time) :void
+  (loop :pointer))
+
 (defcfun ("uv_timer_init" uv-timer-init) :int
   (loop :pointer)
   (handle :pointer))
