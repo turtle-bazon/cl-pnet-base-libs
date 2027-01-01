@@ -3754,3 +3754,38 @@ end, which is the shape the receive path reads."
     (dotimes (i 2)
       (cl-pnet-quic::quic-flush-send-queue conn))
     (= 1 (length (cl-pnet-quic::quic-connection-send-queue conn)))))
+
+(regression empty-fin-before-its-data-does-not-complete-the-stream
+  "an empty FIN at offset N completed a stream whose data had not arrived"
+  ;; A server may end a response with a separate STREAM frame that carries
+  ;; no data, only FIN. Arriving before the data it is at N with
+  ;; nothing delivered: the stream must stay at 0 contiguous bytes and
+  ;; incomplete, and the buffer must not become N zeros.
+  (let* ((conn (make-quic-connection :role :client))
+         (stream (cl-pnet-quic::quic-create-stream conn 0)))
+    (cl-pnet-quic::quic-process-frames conn (stream-frame-bytes 0 527 (u8 '()) t))
+    (let ((early (list (cl-pnet-quic:quic-stream-contiguous stream)
+                       (cl-pnet-quic:quic-stream-complete-p stream)
+                       (fill-pointer (cl-pnet-quic:quic-stream-recv-buffer stream)))))
+      ;; The data the FIN ended now arrives from the start: still incomplete
+      ;; until byte 527.
+      (cl-pnet-quic::quic-process-frames conn (stream-frame-bytes 0 0 (u8 '(65 66)) nil))
+      (let ((mid (list (cl-pnet-quic:quic-stream-contiguous stream)
+                       (cl-pnet-quic:quic-stream-complete-p stream))))
+        (cl-pnet-quic::quic-process-frames
+         conn (stream-frame-bytes 0 2 (make-array 525 :element-type '(unsigned-byte 8)
+                                                  :initial-element 66) nil))
+        (and (equal early '(0 nil 0))
+             (equal mid '(2 nil))
+             (cl-pnet-quic:quic-stream-complete-p stream)
+             (= 527 (cl-pnet-quic:quic-stream-contiguous stream)))))))
+
+(regression append-with-no-data-moves-no-buffer
+  "a zero-length append at a far offset grew the buffer to zeros"
+  (let ((stream (cl-pnet-quic::make-quic-stream :id 0)))
+    (cl-pnet-quic::quic-stream-append
+     stream 527 (make-array 0 :element-type '(unsigned-byte 8)))
+    (setf (cl-pnet-quic::quic-stream-fin-offset stream) 527)
+    (and (= 0 (cl-pnet-quic:quic-stream-contiguous stream))
+         (null (cl-pnet-quic:quic-stream-complete-p stream))
+         (= 0 (fill-pointer (cl-pnet-quic:quic-stream-recv-buffer stream))))))

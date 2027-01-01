@@ -2307,16 +2307,25 @@ Grow the buffer geometrically: a large body arrives as hundreds of thousands
 of STREAM frames, and adjusting to the exact end on every frame copied the
 whole buffer each time - quadratic work that starved the receive path, delayed
 ACKs and made the sender cut its congestion window. REPLACE moves a frame in
-one call instead of byte by byte."
+one call instead of byte by byte.
+
+A frame that carries no data - the separate empty FIN a server may send after
+the body - delivers nothing, so it leaves the buffer and its fill pointer
+alone: moving the fill pointer to STREAM-OFFSET would fill the hole with
+zeros the peer never sent, and the stream would look complete while the data
+is still in flight. RECV-OFFSET still rises, because it is the highest offset
+the peer has told us about and the final size counts toward flow control
+(RFC 9000 4.5)."
   (let* ((data-len (length stream-data))
          (buf (quic-stream-recv-buffer stream))
          (needed (+ stream-offset data-len)))
-    (when (> needed (array-total-size buf))
-      (setf buf (adjust-array buf (max needed (* 2 (array-total-size buf)))))
-      (setf (quic-stream-recv-buffer stream) buf))
-    (when (> needed (fill-pointer buf))
-      (setf (fill-pointer buf) needed))
-    (replace buf stream-data :start1 stream-offset)
+    (when (plusp data-len)
+      (when (> needed (array-total-size buf))
+        (setf buf (adjust-array buf (max needed (* 2 (array-total-size buf)))))
+        (setf (quic-stream-recv-buffer stream) buf))
+      (when (> needed (fill-pointer buf))
+        (setf (fill-pointer buf) needed))
+      (replace buf stream-data :start1 stream-offset))
     (setf (quic-stream-recv-offset stream)
           (max (quic-stream-recv-offset stream) needed))
     (quic-stream-note-range stream stream-offset data-len)))
@@ -2341,12 +2350,16 @@ one call instead of byte by byte."
 
 (defun quic-stream-contiguous (stream)
   "Length of the contiguous received prefix starting at offset 0.
-With no recorded ranges the buffer is taken to be one run, which is the
-shape a caller that fills QUIC-STREAM-RECV-BUFFER itself produces; the
-receive path always records a range for every append."
+With no recorded ranges the buffer is taken to be one run only while the
+receive path has not touched the stream (RECV-OFFSET still 0): that is the
+shape a caller that fills QUIC-STREAM-RECV-BUFFER itself produces. Once
+RECV-OFFSET has moved with no range recorded, no byte is known to be
+contiguous - an empty FIN at offset N moves RECV-OFFSET without delivering
+data - and the answer is 0, not whatever the buffer holds."
   (let ((ranges (quic-stream-recv-ranges stream)))
     (cond ((and ranges (<= (caar ranges) 0)) (cdar ranges))
           (ranges 0)
+          ((plusp (quic-stream-recv-offset stream)) 0)
           (t (let ((buf (quic-stream-recv-buffer stream)))
                (if (array-has-fill-pointer-p buf)
                    (fill-pointer buf)
