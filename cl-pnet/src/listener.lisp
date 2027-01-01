@@ -7,8 +7,9 @@
 (defun make-tcp-listener (address port &key read-cb on-accept on-error reuseport
                                        v6only family (backlog 4096))
   "Open a listening TCP socket on ADDRESS:PORT. REUSEPORT asks for
-SO_REUSEPORT, which lets later listeners bind the same address:port too -
-the kernel spreads incoming connections across the group. It must be
+SO_REUSEPORT (SO_REUSEADDR on Windows, which has none), which lets later
+listeners bind the same address:port too - the kernel spreads incoming
+connections across the group. It must be
 requested by every member of the group and set before bind, which is why it
 is a creation option: a listener that binds without it cannot join later.
 V6ONLY, when true and ADDRESS is IPv6, sets IPV6_V6ONLY before bind, so an
@@ -131,7 +132,8 @@ first cancels them."
 (defun make-udp-socket (address port &key reuseport)
   "Create a UDP socket bound to ADDRESS:PORT for receiving.
 Returns a CONNECTION object, or NIL if the socket could not be bound.
-REUSEPORT asks for SO_REUSEPORT, so further sockets may bind the same
+REUSEPORT asks for SO_REUSEPORT (SO_REUSEADDR on Windows, which has none),
+so further sockets may bind the same
 address:port as well and the kernel spreads datagrams across them - every
 socket of the group must request it, before bind, or the later binds fail
 with EADDRINUSE."

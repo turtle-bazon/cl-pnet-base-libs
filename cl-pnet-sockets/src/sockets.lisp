@@ -601,6 +601,18 @@ caller did not look at."
 #-(or linux win32 windows)
 (defconstant +so-reuseport+ #x0200)
 
+;;; The option a socket sets to let another socket bind its port too, for
+;;; TCP and UDP alike. Windows has no SO_REUSEPORT at all: SO_REUSEADDR
+;;; there is the one that lets a second socket bind the port, though
+;;; Windows then hands each datagram, or each connection, to one socket of
+;;; the pair rather than spreading them across the group. Elsewhere
+;;; SO_REUSEPORT is the sharing option, and the kernel balances across the
+;;; members.
+#+(or win32 windows)
+(defconstant +reuseport-option+ +so-reuseaddr+)
+#-(or win32 windows)
+(defconstant +reuseport-option+ +so-reuseport+)
+
 ;;; IPV6_V6ONLY decides whether an AF_INET6 wildcard listener also accepts
 ;;; IPv4-mapped connections. Like the reuse options it only counts before
 ;;; bind, and the numbers differ: Linux chose 26, the BSDs, macOS and Windows
@@ -1395,6 +1407,33 @@ EADDRINUSE."
   (cffi:with-foreign-object (optval :int)
     (setf (cffi:mem-ref optval :int) value)
     (zerop (c-setsockopt fd level option optval (cffi:foreign-type-size :int)))))
+
+(defun set-reuseport (fd)
+  "Let socket FD share its port with another that asks for the same.
+
+Sets SO_REUSEPORT where the kernel has it and SO_REUSEADDR on Windows,
+which has no SO_REUSEPORT (see +REUSEPORT-OPTION+). T when the kernel
+took the option, NIL when it refused - a socket that bound without it
+would be an outsider to any group and fail later as somebody else's
+EADDRINUSE."
+  (set-socket-option fd +sol-socket+ +reuseport-option+ 1))
+
+#-(or win32 windows) (defun set-listener-reuseaddr (fd)
+  "Let TCP listener FD rebind its port while old connections sit in TIME_WAIT.
+
+Does nothing on Windows, where the rebind needs no option and SO_REUSEADDR
+would hand the port to any second live listener - that sharing is asked for
+with SET-REUSEPORT, and refused otherwise."
+  (set-socket-option fd +sol-socket+ +so-reuseaddr+ 1))
+
+#+(or win32 windows) (defun set-listener-reuseaddr (fd)
+  "Let TCP listener FD rebind its port while old connections sit in TIME_WAIT.
+
+A no-op on Windows, which rebinds such a port without asking and where
+SO_REUSEADDR would let a second live listener take the port (see
+SET-REUSEPORT)."
+  (declare (ignore fd))
+  t)
 
 #+(or win32 windows) (defun close-open-fd (fd)
   (when (socket-valid-p fd)

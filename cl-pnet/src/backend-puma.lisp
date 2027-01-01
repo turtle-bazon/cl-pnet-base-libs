@@ -484,18 +484,16 @@ in that window."
       (unwind-protect
            (progn
              (cl-pnet-sockets:set-tcp-keepalive fd)
-             (cl-pnet-sockets:set-socket-option fd cl-pnet-sockets:+sol-socket+
-                                                cl-pnet-sockets:+so-reuseaddr+ 1)
+             (cl-pnet-sockets:set-listener-reuseaddr fd)
              (when (and v6only (eq bind-family :inet6))
                (cl-pnet-sockets:set-socket-option
                 fd cl-pnet-sockets:+ipproto-ipv6+
                 cl-pnet-sockets:+ipv6-v6only+ 1))
              (when (and reuseport
-                        (not (cl-pnet-sockets:set-socket-option
-                              fd cl-pnet-sockets:+sol-socket+
-                              cl-pnet-sockets:+so-reuseport+ 1)))
-               ;; No SO_REUSEPORT on this kernel; a bind without it could never
-               ;; join a group. The cleanup closes FD, still unregistered.
+                        (not (cl-pnet-sockets:set-reuseport fd)))
+               ;; No port-sharing option on this kernel; a bind without it
+               ;; could never join a group. The cleanup closes FD, still
+               ;; unregistered.
                (let ((err (cl-pnet-sockets:c-errno)))
                  (when on-error (funcall on-error (- err)))
                  (return-from perform-puma-listen nil)))
@@ -1138,13 +1136,14 @@ into it is a use-after-free; the queue serializes the two."
       (return-from udp-listen/puma nil))
     (unwind-protect
          (progn
-           (cl-pnet-sockets:set-socket-option fd cl-pnet-sockets:+sol-socket+
-                                              cl-pnet-sockets:+so-reuseaddr+ 1)
+           ;; No SO_REUSEADDR: a datagram socket has no TIME_WAIT to wait
+           ;; out, and on Linux the option lets a second UDP socket bind a
+           ;; live port and take half its datagrams, so a duplicate server
+           ;; would look healthy and hear nothing.  Sharing a port is asked
+           ;; for with :REUSEPORT, and only then.
            (when (and reuseport
-                      (not (cl-pnet-sockets:set-socket-option
-                            fd cl-pnet-sockets:+sol-socket+
-                            cl-pnet-sockets:+so-reuseport+ 1)))
-             ;; No SO_REUSEPORT here: bound alone this socket could never
+                      (not (cl-pnet-sockets:set-reuseport fd)))
+             ;; No sharing option here: bound alone this socket could never
              ;; join a group. The cleanup closes FD, still unregistered.
              (return-from udp-listen/puma nil))
            (multiple-value-bind (addr len)

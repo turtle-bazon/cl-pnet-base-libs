@@ -192,6 +192,11 @@ so they may re-enter SEND-DATA, CLOSE or the event loop without deadlock.")
 ;;; Handles whose write state must not be freed yet because libuv still holds a
 ;;; pointer into it. Set by tcp-close while a write is in flight.
 (defvar *uv-write-free-after* (cl-cht:make-cht :test 'eq :mode :sharded))
+(defconstant +uv-udp-reuseaddr+ 4
+  "UV_UDP_REUSEADDR: uv_udp_bind sets SO_REUSEADDR before the bind. On
+Windows that is the only port-sharing option there is - libuv has no
+SO_REUSEPORT for us to adopt a socket with there.")
+
 (defconstant +uv-write-cancelled+ -125
   "Status reported to ON-ERROR for writes still queued when their connection is
 closed. Matches UV_ECANCELED, which is what libuv reports for a request it
@@ -1772,20 +1777,20 @@ running loop to stop, as on libev: it is the application shutting down."
 ;;; ---- TCP listen ----
 
 (defun %uv-adopt-reuseport-socket (handle address sock-type proto open-fn)
-  "Create a SOCK-TYPE socket for ADDRESS with SO_REUSEPORT set, and hand it
+  "Create a SOCK-TYPE socket for ADDRESS with port sharing set, and hand it
 to HANDLE unbound through OPEN-FN. Returns the descriptor on success, or
 (NIL code) with CODE already negative for ON-ERROR.
 
 libuv makes the descriptor inside uv_udp_bind/uv_tcp_bind, and the kernel
-forms the SO_REUSEPORT group at bind - so through the normal path the
-option can never arrive in time, and this libuv (1.44.2) has no
-UV_UDP_REUSEPORT flag to ask for it at bind either. The socket is therefore
-made here, the option set on it, and the descriptor adopted with
-uv_*_open, which leaves it unbound for the bind that follows. SO_REUSEADDR
-comes along too, so a group member is the same socket on every backend;
-only a refused SO_REUSEPORT aborts - on a kernel without it, a bind that
-quietly skipped the group would come back later as somebody else's
-EADDRINUSE."
+forms the sharing group at bind - so through the normal path the option
+can never arrive in time, and this libuv (1.44.2) has no reuseport bind
+flag either. The socket is therefore made here, the option set on it
+(SO_REUSEPORT, or SO_REUSEADDR on Windows - see SET-REUSEPORT), and the
+descriptor adopted with uv_*_open, which leaves it unbound for the bind
+that follows. SO_REUSEADDR comes along too, so a group member is the same
+socket on every backend; only a refused sharing option aborts - on a
+kernel without one, a bind that quietly skipped the group would come back
+later as somebody else's EADDRINUSE."
   (let ((fd (cl-pnet-sockets:c-socket
              (if (cl-pnet-sockets:ipv6-address-p address)
                  cl-pnet-sockets:+af-inet6+
@@ -1796,9 +1801,7 @@ EADDRINUSE."
         (values nil (- (cl-pnet-sockets:c-errno)))))
     (cl-pnet-sockets:set-socket-option fd cl-pnet-sockets:+sol-socket+
                                        cl-pnet-sockets:+so-reuseaddr+ 1)
-    (unless (cl-pnet-sockets:set-socket-option
-             fd cl-pnet-sockets:+sol-socket+
-             cl-pnet-sockets:+so-reuseport+ 1)
+    (unless (cl-pnet-sockets:set-reuseport fd)
       (let ((err (cl-pnet-sockets:c-errno)))
         (cl-pnet-sockets:c-close fd)
         (return-from %uv-adopt-reuseport-socket (values nil (- err)))))
@@ -1836,7 +1839,7 @@ UV_TCP_IPV6ONLY bind flag, which sets IPV6_V6ONLY before bind for us."
     (let ((server (cffi:foreign-alloc :char :count (cl-plibuv:pnet-uv-tcp-size)))
           (adopted-fd nil))
       (cl-plibuv:uv-tcp-init (ensure-uv-loop) server)
-      (when (and reuseport #+(or win32 windows) nil #-(or win32 windows) t)
+      (when reuseport
         (multiple-value-bind (fd err)
             (%uv-adopt-reuseport-socket server bind-address
                                         cl-pnet-sockets:+sock-stream+
@@ -2606,7 +2609,17 @@ what makes fd-loop-owned-p answer the same thing on both."
         (when adopted-fd (cl-pnet-sockets:close-open-fd adopted-fd))
         (cffi:foreign-free handle)
         (return-from perform-udp-listen-creation nil))
-      (let ((r (cl-plibuv:uv-udp-bind handle addr 0)))
+      ;; On Windows libuv cannot adopt a UDP socket of ours (uv_udp_open
+      ;; needs an overlapped socket) and has no SO_REUSEPORT;
+      ;; UV_UDP_REUSEADDR is the sharing it does offer there, set before
+      ;; bind. Elsewhere the adopted socket above already carries
+      ;; SO_REUSEPORT, so the bind flags stay zero.
+      (let ((r (cl-plibuv:uv-udp-bind
+                handle addr
+                #+(or win32 windows)
+                (if reuseport +uv-udp-reuseaddr+ 0)
+                #-(or win32 windows)
+                0)))
         (cffi:foreign-free addr)
         (when (< r 0)
           ;; CLOSE-OPEN-FD asks with F_GETFD first: a refused bind may or

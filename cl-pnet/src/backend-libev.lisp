@@ -1182,15 +1182,12 @@ set before bind on an IPv6 socket, where the kernel reads it."
         (when on-error (funcall on-error (- (cl-pnet-sockets:c-errno))))
         (return-from perform-listen-creation nil))
       (cl-pnet-sockets:set-tcp-keepalive fd)
-      (cl-pnet-sockets:set-socket-option fd cl-pnet-sockets:+sol-socket+
-                                         cl-pnet-sockets:+so-reuseaddr+ 1)
+      (cl-pnet-sockets:set-listener-reuseaddr fd)
       (when (and v6only (eq bind-family :inet6))
         (cl-pnet-sockets:set-socket-option fd cl-pnet-sockets:+ipproto-ipv6+
                                            cl-pnet-sockets:+ipv6-v6only+ 1))
       (when (and reuseport
-                 (not (cl-pnet-sockets:set-socket-option
-                       fd cl-pnet-sockets:+sol-socket+
-                       cl-pnet-sockets:+so-reuseport+ 1)))
+                 (not (cl-pnet-sockets:set-reuseport fd)))
         (let ((err (cl-pnet-sockets:c-errno)))
           (cl-pnet-sockets:c-close fd)
           (when on-error (funcall on-error (- err)))
@@ -1840,12 +1837,13 @@ should not have to know which backend it is holding."
                                         cl-pnet-sockets:+ipproto-udp+)))
     (when (< fd 0)
       (return-from udp-listen/libev nil))
-    (cl-pnet-sockets:set-socket-option fd cl-pnet-sockets:+sol-socket+
-                                       cl-pnet-sockets:+so-reuseaddr+ 1)
+    ;; No SO_REUSEADDR: a datagram socket has no TIME_WAIT to wait out, and
+    ;; on Linux the option lets a second UDP socket bind a live port and
+    ;; take half its datagrams, so a duplicate server would look healthy and
+    ;; hear nothing.  Sharing a port is asked for with :REUSEPORT, and only
+    ;; then.
     (when (and reuseport
-               (not (cl-pnet-sockets:set-socket-option
-                     fd cl-pnet-sockets:+sol-socket+
-                     cl-pnet-sockets:+so-reuseport+ 1)))
+               (not (cl-pnet-sockets:set-reuseport fd)))
       ;; The kernel has no SO_REUSEPORT for us (Linux before 3.9); a socket
       ;; that bound without it would be an outsider to any existing group,
       ;; failing later as somebody else's EADDRINUSE - so refuse the bind.

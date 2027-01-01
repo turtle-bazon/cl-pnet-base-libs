@@ -834,8 +834,11 @@ call returns NIL passed while the double close was still there.
 
 192.0.2.0/24 is TEST-NET-1 (RFC 5737): reserved for documentation, so it is
 never assigned to a local interface and bind refuses it with EADDRNOTAVAIL on
-any host. A second UDP bind on the same port would NOT do - these sockets set
-SO_REUSEADDR, which lets it succeed - and a privileged port would need root."
+any host. A second UDP bind on the same port would do, now that these sockets
+do not set SO_REUSEADDR - see udp-second-bind-needs-reuseport - but it is the
+address the refusal comes from that this test is about, and 192.0.2.1 needs
+no luck to fail while a port is only held for as long as a socket stays
+open."
   (let ((closes 0)
         (real-close (symbol-function 'cl-pnet-sockets:c-close)))
     ;; The descriptor the refused listen will use is not known in advance, so
@@ -853,34 +856,28 @@ SO_REUSEADDR, which lets it succeed - and a privileged port would need root."
         "one refused bind closed a descriptor ~D times; >1 is a double close"
         closes)))
 
-#-(or win32 windows)
 (defun socket-reuseport-p (socket)
-  "T when the kernel says SOCKET's descriptor carries SO_REUSEPORT.
+  "T when the kernel says SOCKET's descriptor carries the port-sharing option.
 
 Asking the socket directly, because two members binding one port are no
-witness: plain SO_REUSEADDR already lets a second UDP bind succeed on
-Linux - udp-listen-refused-binds-nothing relies on exactly that - and an
-outsider carrying only SO_REUSEADDR even binds next to a reuseport member,
-since the kernel takes either both-REUSEADDR or both-REUSEPORT. Reading
-the option off the descriptor itself is what settles whether cl-pnet set
+witness: an outsider carrying only SO_REUSEADDR binds next to a reuseport
+member on Linux, since the kernel takes either both-REUSEADDR or
+both-REUSEPORT, so the second bind succeeding proves nothing about what
+cl-pnet set. Reading the option off the descriptor itself is what settles
 it. Handle shapes differ per backend: a plist with :FD on libev and puma,
-a libuv handle that uv_fileno has to be asked."
-  (let ((fd #+(or pnet-backend-libuv windows)
-            (cffi:with-foreign-object (fd-ptr :int)
-              (when (>= (cffi:foreign-funcall "uv_fileno"
-                                              :pointer (cl-pnet:connection-handle socket)
-                                              :pointer fd-ptr :int)
-                        0)
-                (cffi:mem-ref fd-ptr :int)))
-            #-(or pnet-backend-libuv windows)
-            (getf (cl-pnet:connection-handle socket) :fd)))
+a libuv handle that uv_fileno has to be asked.
+
+Windows has no SO_REUSEPORT: SO_REUSEADDR is the option that lets a UDP
+socket share the port there, so that is what gets read back."
+  (let ((fd (cl-pnet:connection-fileno socket)))
     (and (integerp fd)
          (cffi:with-foreign-objects ((optval :int) (optlen :unsigned-int))
            (setf (cffi:mem-ref optlen :unsigned-int)
                  (cffi:foreign-type-size :int))
            (and (zerop (cl-pnet-sockets:c-getsockopt
                         fd cl-pnet-sockets:+sol-socket+
-                        cl-pnet-sockets:+so-reuseport+
+                        #+(or win32 windows) cl-pnet-sockets:+so-reuseaddr+
+                        #-(or win32 windows) cl-pnet-sockets:+so-reuseport+
                         optval optlen))
                 (/= 0 (cffi:mem-ref optval :int)))))))
 
@@ -921,7 +918,7 @@ privates at compile time breaks the other backend's build."
                (sleep 0.01))
       (funcall running))))
 
-#-(or win32 windows) (test udp-reuseport-group
+(test udp-reuseport-group
   "Two UDP sockets bind one port when both ask for :reuseport t, and one
 datagram reaches exactly one of them.
 
@@ -981,7 +978,29 @@ spreading a second receiver over one port has to mean."
       (cl-pnet:close-udp-socket first)
       (cl-pnet:drain-close-callbacks))))
 
-#-(or win32 windows) (test tcp-reuseport-group
+(test udp-second-bind-needs-reuseport
+  "A second UDP socket on a live port is refused unless it asked for
+:reuseport.
+
+UDP has no TIME_WAIT to wait out, so SO_REUSEADDR has no business on a
+datagram socket: on Linux it lets a second socket bind a port that is
+already receiving, and the kernel then hands each datagram to one of the
+two. A server started twice by mistake looks healthy and hears half the
+traffic - and its duplicate takes half the first one's clients. This
+pins the refusal: the second bind answers NIL."
+  (let ((first (cl-pnet:make-udp-socket "127.0.0.1" 0)))
+    (is (not (null first)))
+    (unwind-protect
+         (let* ((port (cl-pnet:socket-bound-port first))
+                (second (cl-pnet:make-udp-socket "127.0.0.1" port)))
+           (when second
+             (cl-pnet:close-udp-socket second))
+           (is (null second)
+               "a second UDP socket bound port ~D without :reuseport" port))
+      (cl-pnet:close-udp-socket first)
+      (cl-pnet:drain-close-callbacks))))
+
+(test tcp-reuseport-group
   "Two listeners with :reuseport t bind one port, and a connection is
 accepted exactly once between them.
 
@@ -992,7 +1011,13 @@ existing at all is the proof. What the kernel then does with a
 connection is spread it across the group: one connection goes to exactly
 one listener, never both, which the shared accept counter pins - it
 counts accepts across BOTH listeners, so a double accept and a dropped
-connection both fail it."
+connection both fail it.
+
+Windows has no SO_REUSEPORT: SO_REUSEADDR is the sharing option there
+(see SET-REUSEPORT). There a plain second listener is refused after a
+sharer took the port, and two sharers bind - so the same two :reuseport
+listeners do prove it, and the shared accept counter pins that a
+connection lands on exactly one of them there too."
   (let* ((accepted 0)
          (count-accept (lambda (conn) (declare (ignore conn)) (incf accepted)))
          (ignore-read (lambda (conn data) (declare (ignore conn data)))))
