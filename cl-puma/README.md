@@ -28,11 +28,12 @@ Design goals:
 - Linux: implemented and load-tested here.
 - BSD/macOS: kqueue backend is included; needs native validation on
   FreeBSD/OpenBSD/NetBSD/macOS.
-- Windows: IOCP queue backend is included; it still needs the overlapped
-  read/write/accept/connect request layer above it.
+- Windows: `select()`-based readiness backend, validated under Wine (UDP
+  sockets, timers, `call-on-loop`).  There is no IOCP backend.
 
-Windows is intentionally not modeled as epoll. IOCP is a completion model, so
-Unicode APIs, `OVERLAPPED` buffers, and `AcceptEx` need their own backend work.
+Windows is intentionally not modeled as epoll.  A future IOCP backend would be
+a completion model, so Unicode APIs, `OVERLAPPED` buffers, and `AcceptEx` need
+their own backend work.
 
 ## License
 

@@ -111,3 +111,15 @@
             #:+tcp-keepintvl+
             #:+tcp-keepcnt+
             #:+tcp-keepalive+))
+
+;; Exported apart from the DEFPACKAGE form, which is already this long: a
+;; program saved with SAVE-LISP-AND-DIE may call this to start Winsock before
+;; its first socket when it wants to know the answer up front.
+(export (list (intern "ENSURE-WINSOCK" '#:cl-pnet-sockets))
+        '#:cl-pnet-sockets)
+
+(export (list (intern "SET-REUSEPORT" '#:cl-pnet-sockets))
+        '#:cl-pnet-sockets)
+
+(export (list (intern "SET-LISTENER-REUSEADDR" '#:cl-pnet-sockets))
+        '#:cl-pnet-sockets)

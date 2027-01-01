@@ -53,8 +53,31 @@ POSIX reports -1."
     (wVersionRequested :unsigned-short)
     (lpWSAData :pointer))
   (defcfun ("WSACleanup" c-wsa-cleanup) :int)
+  (defcfun ("GetCurrentProcessId" c-get-current-process-id) :unsigned-long)
   (cffi:with-foreign-object (data :unsigned-char 512)
-    (c-wsa-startup #x0202 data)))
+    (c-wsa-startup #x0202 data))
+  (defvar *winsock-process* nil
+    "The process WSAStartup ran in, as GetCurrentProcessId answers it.
+
+A program saved with SAVE-LISP-AND-DIE starts as a new process with this
+variable as it was at save time but with no Winsock behind it, so the
+process id is what tells a working Winsock from a stale name: every socket
+the program opens calls ENSURE-WINSOCK, which starts Winsock again whenever
+the id has changed.")
+  (defun ensure-winsock ()
+    "Make sure Winsock is started in this process.
+Call it before anything that opens a socket; a no-op once Winsock runs
+here, and it starts it again in a dumped program."
+    (let ((pid (c-get-current-process-id)))
+      (unless (eql pid *winsock-process*)
+        (cffi:with-foreign-object (data :unsigned-char 512)
+          (c-wsa-startup #x0202 data))
+        (setf *winsock-process* pid)))))
+
+#-(or win32 windows)
+(defun ensure-winsock ()
+  "Nothing to do off Windows: a POSIX socket needs no process-wide start."
+  nil)
 
 ;;; Socket constants
 (defconstant +af-inet+ 2)
@@ -71,10 +94,19 @@ POSIX reports -1."
 (defconstant +sockaddr-in6-size+ 28)
 
 ;;; Socket functions
-(defcfun ("socket" c-socket) pnet-socket
+(defcfun ("socket" %c-socket) pnet-socket
   (domain :int)
   (type :int)
   (protocol :int))
+
+(defun c-socket (domain type protocol)
+  "Open a socket; on Windows this first makes sure Winsock runs here.
+
+Every socket in this library and in cl-pnet is made through here, so a
+program saved with SAVE-LISP-AND-DIE gets Winsock started again on its first
+socket instead of failing every call."
+  (ensure-winsock)
+  (%c-socket domain type protocol))
 
 (defcfun ("bind" c-bind) :int
   (fd pnet-socket)
@@ -1571,6 +1603,9 @@ Returns (values ADDRESS CANONICAL-NAME).  CANONICAL-NAME is the name
 getaddrinfo obtained after following a CNAME, or NIL when it reported none.
 Signals SIMPLE-ERROR when HOST does not resolve.  Blocking: BURZAY's
 RESOLVE-HOST-CANONICAL runs it on a worker thread."
+  ;; The resolver goes through Winsock on Windows too, so a saved program
+  ;; needs it started before a name is looked up, not only before a socket.
+  (ensure-winsock)
   (cffi:with-foreign-object (hints '(:struct addrinfo))
     (zero-foreign-struct hints '(:struct addrinfo))
     (setf (cffi:foreign-slot-value hints '(:struct addrinfo) 'ai-flags)
@@ -1610,6 +1645,8 @@ records has two entries, and the first may be of a family the peer does not
 listen on.  FAMILY, when :INET or :INET6, restricts the answer to that
 address family.  Signals SIMPLE-ERROR when HOST does not resolve.  Blocking:
 BURZAY's RESOLVE-HOST-ADDRESSES runs it on a worker thread."
+  ;; Winsock resolves names too; a saved program must have it started here.
+  (ensure-winsock)
   (cffi:with-foreign-object (hints '(:struct addrinfo))
     (zero-foreign-struct hints '(:struct addrinfo))
     (setf (cffi:foreign-slot-value hints '(:struct addrinfo) 'ai-family)

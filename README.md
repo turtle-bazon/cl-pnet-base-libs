@@ -159,6 +159,23 @@ then load systems by name. No Quicklisp local-project setup or
 `system-index.txt` is required. The test helper `cl-pnet/tests/pnet-backend.lisp`
 does this automatically and selects the backend from `PNET_BACKEND`.
 
+## On Windows
+
+Winsock is started when the first socket is made, not only when this library
+is loaded, so a program saved with `save-lisp-and-die` works too. To start it
+up front, call `cl-pnet-sockets:ensure-winsock`.
+
+`event-loop-run` blocks, and on Windows `exit` waits for the loop's thread
+while it sits in `select()`. A program that wants to end stops the loop first,
+from a timer, an exit hook, or with `call-on-loop`:
+
+```lisp
+(cl-pnet:call-on-loop (lambda () (cl-pnet:event-loop-stop)))
+```
+
+`*per-thread-loops-p*` adds one loop per thread, so stop the loop of the
+thread whose run is to end.
+
 ## License
 
 GPL-3.0-or-later. Each system directory carries its own `LICENSE`.
