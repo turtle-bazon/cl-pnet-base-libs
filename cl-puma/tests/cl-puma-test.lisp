@@ -268,3 +268,32 @@ is not watched until an unrelated timer or event wakes the loop."
       (when (cl-pnet-sockets:socket-valid-p sock)
         (cl-pnet-sockets:c-close sock)))))
 
+(test puma-udp-send-buffer-stays-on-the-handle
+  "A UDP socket keeps one send buffer, on its puma handle, until it is closed.
+
+The buffer used to be stored with GETF on the fresh plist every SEND-TO call
+received: SETF of a new key put it in that call's own variable, so the
+connection never saw it and each datagram leaked another 65535 octets."
+  (let* ((sock (cl-pnet:make-udp-socket "127.0.0.1" 0))
+         (handle (and sock (getf (cl-pnet::connection-handle sock) :handle))))
+    (is (not (null sock)) "could not make a UDP socket")
+    (unwind-protect
+         (progn
+           (is (typep handle 'cl-pnet::puma-udp-handle))
+           (is (null (cl-pnet::puma-udp-handle-send-buf handle))
+               "a fresh socket already has a send buffer")
+           (let ((target (list :address "127.0.0.1"
+                               :port (cl-pnet:socket-bound-port sock))))
+             (is (cl-pnet:send-to sock (vector 1) target))
+             (let ((buf (cl-pnet::puma-udp-handle-send-buf handle)))
+               (is (not (null buf))
+                   "SEND-TO did not store its buffer on the handle")
+               (is (cl-pnet:send-to sock (vector 2) target))
+               (is (eql buf (cl-pnet::puma-udp-handle-send-buf handle))
+                   "the second SEND-TO allocated another buffer"))))
+      (when sock
+        (cl-pnet:close-udp-socket sock)
+        (cl-pnet:drain-close-callbacks)
+        (is (null (cl-pnet::puma-udp-handle-send-buf handle))
+            "close did not free the send buffer")))))
+

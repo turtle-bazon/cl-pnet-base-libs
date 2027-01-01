@@ -121,6 +121,11 @@ queued and the loop is woken; the loop drains the queue each iteration."
   (read-array nil))
 (defstruct puma-udp-handle
   (fd -1 :type fixnum)
+  ;; The staging buffer of the small-datagram send, on the handle because
+  ;; the socket's plist is a fresh list at every call: a SETF of a new key
+  ;; there assigns the caller's own variable and the buffer is lost.  Freed
+  ;; with the handle.
+  (send-buf nil)
   (batch nil)
   (batch-size nil)
   (batch-buffer-size nil)
@@ -1269,6 +1274,19 @@ into it is a use-after-free; the queue serializes the two."
         (cl-puma:puma-modify-socket (ensure-puma) fd fd cl-puma:+puma-readable+)))))
   socket)
 
+(defun %puma-udp-send-buffer (socket)
+  "The staging buffer of SOCKET's small-datagram send, allocated on demand.
+
+It lives on the socket's PUMA-UDP-HANDLE, not on the socket plist the
+callers pass around: that plist is not stored anywhere, so a SETF of a
+fresh key there reached the caller's variable only and every datagram
+allocated (and leaked) a 64 KiB buffer.  NIL when SOCKET has no handle."
+  (let ((handle (getf socket :handle)))
+    (when (puma-udp-handle-p handle)
+      (or (puma-udp-handle-send-buf handle)
+          (setf (puma-udp-handle-send-buf handle)
+                (cffi:foreign-alloc :char :count 65535))))))
+
 (defun udp-send/puma (socket data address on-error)
   (when (null (getf socket :fd))
     (when on-error (funcall on-error +puma-write-cancelled+))
@@ -1302,9 +1320,7 @@ into it is a use-after-free; the queue serializes the two."
                                 nil)))
                      (release-sockaddr dest-cell))))
             (cffi:foreign-free buf)))
-        (let ((buf (or (getf socket :send-buf)
-                       (setf (getf socket :send-buf)
-                             (cffi:foreign-alloc :char :count 65535)))))
+        (let ((buf (%puma-udp-send-buffer socket)))
           (unless buf
             (when on-error (funcall on-error -12))
             (return-from udp-send/puma nil))
@@ -1354,8 +1370,10 @@ allocates nothing - the same reasoning as the libev twin."
         (when (puma-udp-handle-batch handle)
           (free-udp-recv-batch (puma-udp-handle-batch handle))
           (setf (puma-udp-handle-batch handle) nil))
-        (let ((sb (getf socket :send-buf)))
-          (when sb (cffi:foreign-free sb) (setf (getf socket :send-buf) nil)))
+        (let ((sb (puma-udp-handle-send-buf handle)))
+          (when sb
+            (cffi:foreign-free sb)
+            (setf (puma-udp-handle-send-buf handle) nil)))
         (when fd
           (setf (getf socket :fd) nil))
         (when hfd

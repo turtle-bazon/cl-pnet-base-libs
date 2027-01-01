@@ -142,6 +142,7 @@ backends sees one number for \"nothing to send on\".")
   (udp-callback nil)         ; cached receive callback
   (udp-batch-mode nil)       ; deliver a list of datagrams per recvmmsg
   (udp-shared nil)           ; cached shared-peer mode
+  (udp-send-buf nil)         ; staging buffer of the small-datagram send
   (loop-key nil))            ; loop key that owns this watcher, for foreign closes
 
 (declaim (inline %copy-ub8-to-foreign ensure-scratch))
@@ -2004,6 +2005,19 @@ only what it stopped first. Stopping an idle watcher is a no-op."
               (perform-udp-recv-arm fd watcher))
             socket)))))
 
+(defun %ev-udp-send-buffer (socket)
+  "The staging buffer of SOCKET's small-datagram send, allocated on demand.
+
+It lives on the socket's EV-HANDLE, not on the plist the callers pass
+around: that plist is not stored anywhere, so a SETF of a fresh key there
+reached the caller's variable only and every datagram allocated (and
+leaked) a 64 KiB buffer.  NIL when SOCKET has no handle."
+  (let ((handle (getf socket :handle)))
+    (when (ev-handle-p handle)
+      (or (ev-handle-udp-send-buf handle)
+          (setf (ev-handle-udp-send-buf handle)
+                (cffi:foreign-alloc :char :count +udp-max-datagram+))))))
+
 (defun udp-send/libev (socket data address on-error)
   (when (null (getf socket :fd))
     ;; The socket is gone (closed).  Nothing to send on; report
@@ -2021,9 +2035,7 @@ only what it stopped first. Stopping an idle watcher is a no-op."
          (padded (> len +udp-max-datagram+))
          (buf (if padded
                  (cffi:foreign-alloc :char :count len)
-                 (or (getf socket :send-buf)
-                     (setf (getf socket :send-buf)
-                           (cffi:foreign-alloc :char :count +udp-max-datagram+))))))
+                 (%ev-udp-send-buffer socket))))
     (unless buf
       (when on-error (funcall on-error -12))
       (return-from udp-send/libev nil))
@@ -2096,11 +2108,11 @@ took, or none."
          (when handle
            (free-udp-recv-batch (ev-handle-udp-batch handle))
            (setf (ev-handle-udp-batch handle) nil)
-           (free-recv-buffer (ev-handle-buf handle)))
-         (let ((sb (getf socket :send-buf)))
-           (when sb
-             (cffi:foreign-free sb)
-             (setf (getf socket :send-buf) nil)))
+           (free-recv-buffer (ev-handle-buf handle))
+           (let ((sb (ev-handle-udp-send-buf handle)))
+             (when sb
+               (cffi:foreign-free sb)
+               (setf (ev-handle-udp-send-buf handle) nil))))
          (close-ev-fd fd watcher))
        (getf socket :loop-key)))
     nil))

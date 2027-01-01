@@ -215,7 +215,11 @@ Returns T if the datagram was sent, or NIL if it was refused.  A refusal
 is reported through ON-ERROR callback if provided, with a negative errno.
 
 The caller's buffer is not retained: the datagram is in the kernel's hands
-before this returns, so the caller may reuse its buffer immediately."
+before this returns, so the caller may reuse its buffer immediately.
+
+One socket is one sender at a time.  The staging buffer a send copies DATA
+into belongs to the socket, so two threads calling SEND-TO on the same SOCKET
+at once can interleave their datagrams; give each thread its own SOCKET."
   (udp-send (connection-handle socket) (as-ub8-vector data) address :on-error on-error))
 
 (defun send-to-batch (socket items &key on-error)
