@@ -378,6 +378,22 @@ handler. Returns nothing."
 
 ;;; ACK tracking (RFC 9000 sec 19.3)
 
+(defconstant +quic-max-ack-ranges+ 32
+  "How many received-packet ranges a connection keeps, newest kept.
+RFC 9000 13.2.3 asks a receiver to limit the ranges it tracks and to
+drop the oldest: a packet lost for good leaves a gap that never fills, so
+the range list grows with every loss and an ACK naming all of them
+outgrows one datagram - then the peer hears no ACK at all and closes.")
+
+(defconstant +quic-max-ack-frame-bytes+ 1000
+  "The most an ACK frame may take of a packet, in octets.")
+
+(defun %quic-limit-ack-ranges (ranges)
+  "RANGES (ascending by start) trimmed to the newest +QUIC-MAX-ACK-RANGES+."
+  (if (> (length ranges) +quic-max-ack-ranges+)
+      (last ranges +quic-max-ack-ranges+)
+      ranges))
+
 (defun quic-record-received-pn (conn pn &optional (ack-eliciting t))
   "Record that we received packet number PN for ACK generation.
 ACK-ELICITING (default T) means the packet contained ack-eliciting frames."
@@ -403,16 +419,55 @@ ACK-ELICITING (default T) means the packet contained ack-eliciting frames."
               (if (and result (<= (car range) (1+ (cdr (car result)))))
                   (setf (cdr (car result)) (max (cdr (car result)) (cdr range)))
                   (push range result)))
-            (setf (quic-connection-ack-range conn) (nreverse result))))
+            (setf (quic-connection-ack-range conn)
+                  ;; A range lost for good leaves a gap that is never
+                  ;; filled; keeping them all made the ACK grow without
+                  ;; bound (RFC 9000 13.2.3 allows dropping the oldest).
+                  (%quic-limit-ack-ranges (nreverse result)))))
         (push (cons pn pn) (quic-connection-ack-range conn)))
     (when ack-eliciting
       (setf (quic-connection-ack-need-send conn) t))))
+
+(defun %quic-ack-ranges-body (sorted-ranges budget)
+  "Encode the gaps and lengths of SORTED-RANGES after the first.
+
+SORTED-RANGES is newest first.  Bytes are appended only while they fit into
+BUDGET: a frame longer than a datagram cannot be sent at all, so the older
+ranges are left out rather than making the frame unsendable.  Returns the
+bytes and, as a second value, how many ranges they describe."
+  (let ((result (make-array 0 :element-type '(unsigned-byte 8)
+                              :adjustable t :fill-pointer 0))
+        (prev-start (car (first sorted-ranges)))
+        (included 0))
+    (dolist (range (cdr sorted-ranges))
+      ;; Gap = skipped packets minus one (matches aioquic /
+      ;; RFC 9000 decode: start = prev-end - gap - 1... in
+      ;; our inclusive terms, prev-start - next-end - 2).
+      (let* ((gap (max 0 (- prev-start (cdr range) 2)))
+             (range-len (- (cdr range) (car range)))
+             (gap-bytes (encode-varint gap))
+             (len-bytes (encode-varint range-len))
+             (old (fill-pointer result))
+             (size (+ old (length gap-bytes) (length len-bytes))))
+        (when (> size budget)
+          (return))
+        (adjust-array result size)
+        (setf (fill-pointer result) size)
+        (replace result gap-bytes :start1 old)
+        (replace result len-bytes :start1 (+ old (length gap-bytes)))
+        (incf included)
+        (setf prev-start (car range))))
+    (values result included)))
 
 (defun quic-build-ack-frame (conn &optional ranges largest)
   "Build ACK frame (type 0x02) from received packet numbers. Returns frame bytes.
 RANGES and LARGEST default to the 1-RTT tracking; pass the Initial-space pair
 for Initial ACKs. Packet numbers restart every space, so the spaces must never
-share one range list."
+share one range list.
+
+Only as many of the newest ranges go in as fit into
++QUIC-MAX-ACK-FRAME-BYTES+ (RFC 9000 13.2.3): an ACK too long for one packet
+is an ACK the peer never receives."
   (let ((ranges (if (null ranges) (quic-connection-ack-range conn) ranges))
         (largest (if (null largest) (quic-connection-largest-recv-pn conn) largest)))
     (when (and ranges (>= largest 0))
@@ -421,34 +476,19 @@ share one range list."
              (sorted-ranges (sort (copy-list clean) #'> :key #'car))
              (first-range (car sorted-ranges)))
         (when first-range
-          (let* ((ack-range-count (1- (length sorted-ranges)))
-                 (first-val (max 0 (- (cdr first-range) (car first-range))))
-                 (header (quic-cat
-                                      (encode-varint #x02)
-                                      (encode-varint largest)
-                                      (encode-varint 0)
-                                      (encode-varint ack-range-count)
-                                      (encode-varint first-val)))
-                 (rest-frames
-                  (let ((result (make-array 0 :element-type '(unsigned-byte 8)
-                                               :adjustable t :fill-pointer 0))
-                        (prev-start (car first-range)))
-                    (dolist (range (cdr sorted-ranges))
-                      ;; Gap = skipped packets minus one (matches aioquic /
-                      ;; RFC 9000 decode: start = prev-end - gap - 1... in
-                      ;; our inclusive terms, prev-start - next-end - 2).
-                      (let ((gap (max 0 (- prev-start (cdr range) 2)))
-                            (range-len (- (cdr range) (car range))))
-                        (let ((gap-bytes (encode-varint gap))
-                              (len-bytes (encode-varint range-len)))
-                          (let ((old (fill-pointer result)))
-                            (adjust-array result (+ old (length gap-bytes) (length len-bytes)))
-                            (setf (fill-pointer result) (+ old (length gap-bytes) (length len-bytes)))
-                            (replace result gap-bytes :start1 old)
-                            (replace result len-bytes :start1 (+ old (length gap-bytes))))))
-                      (setf prev-start (car range)))
-                    result)))
-            (quic-cat header rest-frames)))))))
+          ;; The header holds five varints, each at most 8 octets.
+          (multiple-value-bind (rest-frames included)
+              (%quic-ack-ranges-body sorted-ranges
+                                     (- +quic-max-ack-frame-bytes+ 40))
+            (let* ((ack-range-count included)
+                   (first-val (max 0 (- (cdr first-range) (car first-range))))
+                   (header (quic-cat
+                            (encode-varint #x02)
+                            (encode-varint largest)
+                            (encode-varint 0)
+                            (encode-varint ack-range-count)
+                            (encode-varint first-val))))
+              (quic-cat header rest-frames))))))))
 
 (defun quic-entry-space (entry)
   "The packet-number space of a sent-packet ENTRY. Five-element entries
