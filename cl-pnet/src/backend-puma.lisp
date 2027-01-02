@@ -655,6 +655,11 @@ during perform-puma-connect, so this returns immediately)."
         when (or handle (connection-closed connection)) return handle
         do (sleep 0.001)))
 
+(defstruct puma-connect-state
+  read-cb
+  on-connect
+  on-error)
+
 (defun tcp-read/puma (connection callback)
   (let ((handle (await-connection-handle connection)))
     (when (puma-connection-handle-p handle)
@@ -860,11 +865,6 @@ spin on its hangup at worst.  Returns T when it closed the handle."
           (cffi:mem-ref errlen :unsigned-int) (cffi:foreign-type-size :int))
     (cl-pnet-sockets:c-getsockopt fd cl-pnet-sockets:+sol-socket+ cl-pnet-sockets:+so-error+ errval errlen)
     (cffi:mem-ref errval :int)))
-
-(defstruct puma-connect-state
-  read-cb
-  on-connect
-  on-error)
 
 (defun fail-puma-connect (connection fd sockerr)
   "Report a failed connect exactly once; succeeds only when it won the race."
